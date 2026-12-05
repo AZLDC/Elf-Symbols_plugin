@@ -1,0 +1,418 @@
+"""滑鼠定位玩具：Scroll Lock、Scroll Lock、Ctrl 切換四向半透明標記。
+
+放在 moduel 即隨主程式載入；移至 moduel/off 後重啟即可停用。
+僅讀取游標座標，不攔截鍵盤、滑鼠，也不修改系統游標。
+"""
+import atexit
+import ctypes
+from ctypes import wintypes as wt
+import queue
+import threading
+import time
+import traceback
+
+import keyboard
+
+
+GAP = 64                  # 游標與標記最近邊緣的距離（實體像素）
+ARM_WIDTH = 28
+OPACITY = 190             # 紅線透明度：0 全透明，255 不透明
+COLOR = 0x003333FF        # Win32 COLORREF：紅色 RGB(255, 51, 51)
+BACKGROUND_COLOR = 0x00F0AF5A  # 淺藍底 RGB(90, 175, 240)
+BACKGROUND_OPACITY = 96       # 底色約 62% 透明，讓底下內容更容易看清
+SEQUENCE_TIMEOUT = 0.5
+FRAME_MS = 16
+
+
+class Sequence:
+    """區分真正按下與長按重複；整段序列須在時間窗內完成。"""
+    def __init__(self):
+        self.pressed = set()
+        self.count = 0
+        self.started = 0.0
+
+    def feed(self, name, event_type, scan_code, now):
+        # Windows 左右 Ctrl 共用 scan code 29，名稱才能區分實體按鍵。
+        key = (scan_code, name)
+        if event_type == 'up':
+            self.pressed.discard(key)
+            return False
+        if event_type != 'down' or key in self.pressed:
+            return False
+        self.pressed.add(key)
+        if self.count and now - self.started > SEQUENCE_TIMEOUT:
+            self.count = 0
+        if name == 'scroll lock':
+            if self.count != 1:
+                self.started = now
+                self.count = 1
+            else:
+                self.count = 2
+            return False
+        matched = self.count == 2 and name in ('ctrl', 'left ctrl', 'right ctrl')
+        self.count = 0
+        return matched
+
+
+def marker_canvases(x, y, bounds):
+    """固定尺寸細長畫布：同螢幕移動時不調整 backing bitmap 大小。"""
+    left, top, right, bottom = bounds
+    half = ARM_WIDTH // 2
+    return (
+        (x - half, top, ARM_WIDTH, bottom - top),
+        (x - half, top, ARM_WIDTH, bottom - top),
+        (left, y - half, right - left, ARM_WIDTH),
+        (left, y - half, right - left, ARM_WIDTH),
+    )
+
+
+def marker_rects(x, y, bounds):
+    """延伸至目前螢幕四邊的可見矩形；貼邊時某一臂可為空。"""
+    left, top, right, bottom = bounds
+    half = ARM_WIDTH // 2
+    def clip(l, t, r, b):
+        l, r = max(left, min(l, right)), max(left, min(r, right))
+        t, b = max(top, min(t, bottom)), max(top, min(b, bottom))
+        return l, t, max(0, r-l), max(0, b-t)
+    return (clip(x-half, top, x-half+ARM_WIDTH, y-GAP),
+            clip(x-half, y+GAP, x-half+ARM_WIDTH, bottom),
+            clip(left, y-half, x-GAP, y-half+ARM_WIDTH),
+            clip(x+GAP, y-half, right, y-half+ARM_WIDTH))
+
+
+user32 = ctypes.WinDLL('user32', use_last_error=True)
+gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+LRESULT = ctypes.c_ssize_t
+WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+
+class WNDCLASS(ctypes.Structure):
+    _fields_ = [('style', wt.UINT), ('lpfnWndProc', WNDPROC),
+                ('cbClsExtra', ctypes.c_int), ('cbWndExtra', ctypes.c_int),
+                ('hInstance', wt.HINSTANCE), ('hIcon', wt.HANDLE),
+                ('hCursor', wt.HANDLE), ('hbrBackground', wt.HANDLE),
+                ('lpszMenuName', wt.LPCWSTR), ('lpszClassName', wt.LPCWSTR)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [('cbSize', wt.DWORD), ('rcMonitor', wt.RECT),
+                ('rcWork', wt.RECT), ('dwFlags', wt.DWORD)]
+
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [('biSize', wt.DWORD), ('biWidth', wt.LONG), ('biHeight', wt.LONG),
+                ('biPlanes', wt.WORD), ('biBitCount', wt.WORD),
+                ('biCompression', wt.DWORD), ('biSizeImage', wt.DWORD),
+                ('biXPelsPerMeter', wt.LONG), ('biYPelsPerMeter', wt.LONG),
+                ('biClrUsed', wt.DWORD), ('biClrImportant', wt.DWORD)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [('BlendOp', wt.BYTE), ('BlendFlags', wt.BYTE),
+                ('SourceConstantAlpha', wt.BYTE), ('AlphaFormat', wt.BYTE)]
+
+
+def _bind(dll, name, result, *args):
+    fn = getattr(dll, name)
+    fn.restype = result
+    fn.argtypes = list(args)
+    return fn
+
+
+_bind(kernel32, 'GetModuleHandleW', wt.HMODULE, wt.LPCWSTR)
+_bind(user32, 'RegisterClassW', wt.ATOM, ctypes.POINTER(WNDCLASS))
+_bind(user32, 'UnregisterClassW', wt.BOOL, wt.LPCWSTR, wt.HINSTANCE)
+_bind(user32, 'CreateWindowExW', wt.HWND, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR,
+      wt.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+      wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID)
+_bind(user32, 'DefWindowProcW', LRESULT, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+_bind(user32, 'UpdateLayeredWindow', wt.BOOL, wt.HWND, wt.HDC,
+      ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE), wt.HDC,
+      ctypes.POINTER(wt.POINT), wt.DWORD, ctypes.POINTER(BLENDFUNCTION), wt.DWORD)
+_bind(user32, 'MonitorFromPoint', wt.HANDLE, wt.POINT, wt.DWORD)
+_bind(user32, 'GetMonitorInfoW', wt.BOOL, wt.HANDLE, ctypes.POINTER(MONITORINFO))
+_bind(user32, 'GetSystemMetrics', ctypes.c_int, ctypes.c_int)
+_bind(user32, 'SetWindowRgn', ctypes.c_int, wt.HWND, wt.HANDLE, wt.BOOL)
+_bind(user32, 'ValidateRect', wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
+_bind(gdi32, 'CreateRectRgn', wt.HANDLE, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int)
+_bind(gdi32, 'CreateCompatibleDC', wt.HDC, wt.HDC)
+_bind(gdi32, 'DeleteDC', wt.BOOL, wt.HDC)
+_bind(gdi32, 'CreateDIBSection', wt.HANDLE, wt.HDC, ctypes.POINTER(BITMAPINFOHEADER),
+      wt.UINT, ctypes.POINTER(wt.LPVOID), wt.HANDLE, wt.DWORD)
+_bind(user32, 'SetWindowPos', wt.BOOL, wt.HWND, wt.HWND,
+      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
+_bind(user32, 'ShowWindow', wt.BOOL, wt.HWND, ctypes.c_int)
+_bind(user32, 'DestroyWindow', wt.BOOL, wt.HWND)
+_bind(user32, 'GetCursorPos', wt.BOOL, ctypes.POINTER(wt.POINT))
+_bind(user32, 'GetClientRect', wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
+_bind(user32, 'SetThreadDpiAwarenessContext', wt.HANDLE, wt.HANDLE)
+_bind(user32, 'SetTimer', ctypes.c_size_t, wt.HWND, ctypes.c_size_t, wt.UINT, wt.LPVOID)
+_bind(user32, 'KillTimer', wt.BOOL, wt.HWND, ctypes.c_size_t)
+_bind(user32, 'GetMessageW', wt.BOOL, ctypes.POINTER(wt.MSG), wt.HWND, wt.UINT, wt.UINT)
+_bind(user32, 'TranslateMessage', wt.BOOL, ctypes.POINTER(wt.MSG))
+_bind(user32, 'DispatchMessageW', LRESULT, ctypes.POINTER(wt.MSG))
+_bind(user32, 'PostMessageW', wt.BOOL, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+_bind(user32, 'PostQuitMessage', None, ctypes.c_int)
+_bind(gdi32, 'SelectObject', wt.HANDLE, wt.HDC, wt.HANDLE)
+_bind(gdi32, 'DeleteObject', wt.BOOL, wt.HANDLE)
+
+
+def monitor_bounds(x, y):
+    info = MONITORINFO()
+    info.cbSize = ctypes.sizeof(info)
+    monitor = user32.MonitorFromPoint(wt.POINT(x, y), 2)  # MONITOR_DEFAULTTONEAREST
+    if monitor and user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+        r = info.rcMonitor  # 包含工作列；不是 rcWork
+        return r.left, r.top, r.right, r.bottom
+    # 查不到個別螢幕時才退回虛擬桌面，支援負座標。
+    left, top, width, height = (user32.GetSystemMetrics(i) for i in (76, 77, 78, 79))
+    if width <= 0 or height <= 0:
+        raise RuntimeError('無法取得螢幕範圍')
+    return left, top, left+width, top+height
+
+
+def stripe_pixels(width, height):
+    """16px 重複紋理，預乘 BGRA；只在螢幕尺寸改變時建立。"""
+    def premultiply(color, alpha):
+        return bytes((((color >> 16) & 255)*alpha//255,
+                      ((color >> 8) & 255)*alpha//255,
+                      (color & 255)*alpha//255, alpha))
+    background = premultiply(BACKGROUND_COLOR, BACKGROUND_OPACITY)
+    foreground = premultiply(COLOR, OPACITY)
+    # 在整塊藍底上疊紅線（source-over），不是用紅線取代底色。
+    pixel = bytes(fg + (bg*(255-OPACITY)+127)//255
+                  for fg, bg in zip(foreground, background))
+    rows = []
+    for y in range(16):
+        tile = b''.join(pixel if (x+y) % 16 < 3 else background for x in range(16))
+        rows.append((tile * ((width+15)//16))[:width*4])
+    block = b''.join(rows)
+    return block * (height//16) + b''.join(rows[:height % 16])
+
+
+def upload_stripes(handles, width, height):
+    """同方向兩臂共用來源 DIB，上傳後由 Windows 保留像素；即刻釋放來源。"""
+    dc = gdi32.CreateCompatibleDC(None)
+    bitmap = old = None
+    try:
+        if not dc:
+            raise ctypes.WinError(ctypes.get_last_error())
+        header = BITMAPINFOHEADER()
+        header.biSize = ctypes.sizeof(header)
+        header.biWidth, header.biHeight = width, -height
+        header.biPlanes, header.biBitCount = 1, 32
+        bits = wt.LPVOID()
+        bitmap = gdi32.CreateDIBSection(dc, ctypes.byref(header), 0, ctypes.byref(bits), None, 0)
+        if not bitmap:
+            raise ctypes.WinError(ctypes.get_last_error())
+        old = gdi32.SelectObject(dc, bitmap)
+        pixels = stripe_pixels(width, height)
+        ctypes.memmove(bits, pixels, len(pixels))
+        size, source = wt.SIZE(width, height), wt.POINT(0, 0)
+        blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER / AC_SRC_ALPHA
+        for hwnd in handles:
+            if not user32.UpdateLayeredWindow(hwnd, None, None, ctypes.byref(size), dc,
+                                              ctypes.byref(source), 0, ctypes.byref(blend), 2):
+                raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        if old:
+            gdi32.SelectObject(dc, old)
+        if bitmap:
+            gdi32.DeleteObject(bitmap)
+        if dc:
+            gdi32.DeleteDC(dc)
+
+OVERLAY_STYLE = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
+# WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+
+
+class MouseLocator:
+    def __init__(self):
+        self.windows = []
+        self.visible = False
+        self._commands = queue.SimpleQueue()
+        self._ready = threading.Event()
+        self._thread = None
+        self._error = None
+        self._sequence = Sequence()
+        self._last_position = None
+        self._last_bounds = None
+        self._surface_size = None
+        self._shown = False
+
+    def toggle(self):
+        self._commands.put('toggle')
+
+    def _on_key(self, event):
+        if self._sequence.feed((event.name or '').lower(), event.event_type,
+                               event.scan_code, time.monotonic()):
+            self.toggle()
+
+    def start(self):
+        if self._thread and self._thread.is_alive():
+            return False
+        self._ready.clear()
+        self._error = None
+        self._thread = threading.Thread(target=self._run, name='MouseLocator', daemon=True)
+        self._thread.start()
+        if not self._ready.wait(5):
+            raise RuntimeError('滑鼠定位插件啟動逾時')
+        if self._error:
+            raise RuntimeError('滑鼠定位插件啟動失敗') from self._error
+        return True
+
+    def stop(self):
+        if self.windows:
+            user32.PostMessageW(self.windows[0], 0x0010, 0, 0)  # WM_CLOSE
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=3)
+
+    def _tick(self):
+        while not self._commands.empty():
+            self._commands.get_nowait()
+            self.visible = not self.visible
+            self._last_position = None
+        if not self.visible:
+            self._hide()
+            return
+        point = wt.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            # 安全桌面或工作階段切換時，隱藏舊標記以免誤導。
+            self._hide()
+            self._last_position = None
+            return
+        position = (point.x, point.y)
+        if position == self._last_position:
+            return
+        bounds = monitor_bounds(*position)
+        self._render(*position, bounds)
+        self._last_bounds = bounds
+        self._last_position = position
+
+    def _hide(self):
+        if self._shown:
+            for hwnd in self.windows:
+                user32.ShowWindow(hwnd, 0)
+            self._shown = False
+
+    def _render(self, x, y, bounds):
+        left, top, right, bottom = bounds
+        size = right-left, bottom-top
+        if size != self._surface_size:
+            self._hide()
+            upload_stripes(self.windows[:2], ARM_WIDTH, size[1])
+            upload_stripes(self.windows[2:], size[0], ARM_WIDTH)
+            self._surface_size = size
+        for hwnd, canvas, visible in zip(self.windows, marker_canvases(x, y, bounds),
+                                         marker_rects(x, y, bounds)):
+            cx, cy, cw, ch = canvas
+            vx, vy, vw, vh = visible
+            region = gdi32.CreateRectRgn(vx-cx, vy-cy, vx-cx+vw, vy-cy+vh)
+            if not region:
+                raise ctypes.WinError(ctypes.get_last_error())
+            # 成功後 HRGN 所有權轉給 Windows，僅失敗時自行釋放。
+            if not user32.SetWindowRgn(hwnd, region, True):
+                error = ctypes.get_last_error()
+                gdi32.DeleteObject(region)
+                raise ctypes.WinError(error)
+            if not user32.SetWindowPos(hwnd, wt.HWND(-1), cx, cy, cw, ch,
+                                       0x0010 | 0x0040 | 0x0001):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE：只移動，不重建像素。
+        self._shown = True
+
+    def _wndproc(self, hwnd, message, wparam, lparam):
+        try:
+            if message == 0x0113:  # WM_TIMER
+                self._tick()
+                return 0
+            if message == 0x000F:  # WM_PAINT
+                user32.ValidateRect(hwnd, None)  # 像素由 UpdateLayeredWindow 快取
+                return 0
+            if message == 0x0014:  # WM_ERASEBKGND
+                return 1
+            if message == 0x007E:  # WM_DISPLAYCHANGE
+                self._last_position = None
+                self._surface_size = None
+                return 0
+            if message == 0x0084:  # WM_NCHITTEST (layered style also passes across threads)
+                return -1  # HTTRANSPARENT
+            if message == 0x0021:  # WM_MOUSEACTIVATE
+                return 3  # MA_NOACTIVATE
+            if message == 0x0010:  # WM_CLOSE
+                user32.PostQuitMessage(0)
+                return 0
+        except Exception:
+            traceback.print_exc()
+            user32.PostQuitMessage(1)
+            return 0
+        return user32.DefWindowProcW(hwnd, message, wparam, lparam)
+
+    def _run(self):
+        hook = None
+        atom = 0
+        class_name = 'ElfMouseLocator_{}'.format(id(self))
+        instance = kernel32.GetModuleHandleW(None)
+        self._callback = WNDPROC(self._wndproc)  # Keep alive until all HWNDs are destroyed.
+        old_dpi = user32.SetThreadDpiAwarenessContext(wt.HANDLE(-4))
+        try:
+            wc = WNDCLASS()
+            wc.lpfnWndProc = self._callback
+            wc.hInstance = instance
+            wc.lpszClassName = class_name
+            atom = user32.RegisterClassW(ctypes.byref(wc))
+            if not atom:
+                raise ctypes.WinError(ctypes.get_last_error())
+            self._surface_size = None
+            self._last_position = None
+            for _ in range(4):
+                hwnd = user32.CreateWindowExW(OVERLAY_STYLE, class_name, '滑鼠定位',
+                                              0x80000000, 0, 0, 1, 1,
+                                              None, None, instance, None)
+                if not hwnd:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                self.windows.append(hwnd)
+            if not user32.SetTimer(self.windows[0], 1, FRAME_MS, None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            hook = keyboard.hook(self._on_key, suppress=False)
+            self._ready.set()
+            msg = wt.MSG()
+            while True:
+                result = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if result == -1:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                if result == 0:
+                    break
+                user32.TranslateMessage(ctypes.byref(msg))
+                user32.DispatchMessageW(ctypes.byref(msg))
+        except Exception as exc:
+            self._error = exc
+            traceback.print_exc()
+        finally:
+            if hook is not None:
+                keyboard.unhook(hook)
+            if self.windows:
+                user32.KillTimer(self.windows[0], 1)
+            for hwnd in self.windows:
+                user32.DestroyWindow(hwnd)
+            self.windows.clear()
+            self.visible = False
+            self._shown = False
+            self._surface_size = None
+            if atom:
+                user32.UnregisterClassW(class_name, instance)
+            if old_dpi:
+                user32.SetThreadDpiAwarenessContext(old_dpi)
+            self._ready.set()
+
+
+if __name__ == '__main__' or __name__.startswith('moduel.'):
+    _locator = MouseLocator()
+    atexit.register(_locator.stop)
+    _locator.start()
+    if __name__ == '__main__':
+        try:
+            _locator._thread.join()
+        except KeyboardInterrupt:
+            _locator.stop()

@@ -1,0 +1,144 @@
+import importlib.util
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+
+spec = importlib.util.spec_from_file_location(
+    'mouse_locator_test_target',
+    Path(__file__).resolve().parents[1] / 'moduel' / 'mouseLocator.py',
+)
+locator = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(locator)
+
+
+class SequenceTests(unittest.TestCase):
+    def setUp(self):
+        self.sequence = locator.Sequence()
+
+    def key(self, name, when, event_type='down', code=None):
+        return self.sequence.feed(name, event_type, code or name, when)
+
+    def scroll(self, when):
+        self.key('scroll lock', when)
+        self.key('scroll lock', when + .01, 'up')
+
+    def test_toggle_once_on_each_complete_sequence(self):
+        for start in (0, 1):
+            self.scroll(start)
+            self.scroll(start + .1)
+            self.assertTrue(self.key('left ctrl', start + .2))
+            self.assertFalse(self.key('left ctrl', start + .21))
+            self.key('left ctrl', start + .3, 'up')
+
+    def test_right_ctrl_and_generic_ctrl(self):
+        for name in ('right ctrl', 'ctrl'):
+            self.setUp()
+            self.scroll(0)
+            self.scroll(.1)
+            self.assertTrue(self.key(name, .2))
+
+    def test_repeat_is_not_a_second_scroll(self):
+        self.key('scroll lock', 0)
+        self.key('scroll lock', .1)
+        self.assertFalse(self.key('ctrl', .2))
+
+    def test_opposite_ctrl_is_distinct_even_with_same_scan_code(self):
+        for held, final in (('ctrl', 'right ctrl'), ('right ctrl', 'ctrl')):
+            self.setUp()
+            self.key(held, 0, code=29)
+            self.scroll(.1)
+            self.scroll(.2)
+            self.assertTrue(self.key(final, .3, code=29))
+
+    def test_timeout_is_for_whole_sequence(self):
+        self.scroll(0)
+        self.scroll(.3)
+        self.assertFalse(self.key('ctrl', .6))
+
+    def test_other_key_cancels_sequence(self):
+        self.scroll(0)
+        self.scroll(.1)
+        self.key('a', .15)
+        self.assertFalse(self.key('ctrl', .2))
+
+    def test_ctrl_before_second_scroll_does_not_trigger(self):
+        self.scroll(0)
+        self.assertFalse(self.key('ctrl', .1))
+        self.scroll(.2)
+        self.assertFalse(self.key('right ctrl', .3))
+
+
+class GeometryTests(unittest.TestCase):
+    def test_four_arms_leave_center_clear_even_on_negative_monitor(self):
+        for x, y, bounds in ((500, 400, (0, 0, 3840, 2160)),
+                             (-1200, -300, (-3840, -2160, 0, 0)),
+                             (0, 0, (0, 0, 1920, 1080))):
+            rects = locator.marker_rects(x, y, bounds)
+            self.assertEqual(len(rects), 4)
+            for left, top, width, height in rects:
+                if not width or not height:
+                    continue
+                self.assertTrue(left + width <= x - locator.GAP
+                                or left >= x + locator.GAP
+                                or top + height <= y - locator.GAP
+                                or top >= y + locator.GAP)
+                self.assertGreaterEqual(width, 0)
+                self.assertGreaterEqual(height, 0)
+
+    def test_arms_reach_monitor_edges(self):
+        bounds = (-3840, -500, 0, 1660)
+        top, bottom, left, right = locator.marker_rects(-1900, 600, bounds)
+        self.assertEqual(top[1], bounds[1])
+        self.assertEqual(bottom[1] + bottom[3], bounds[3])
+        self.assertEqual(left[0], bounds[0])
+        self.assertEqual(right[0] + right[2], bounds[2])
+
+    def test_edges_corners_and_tiny_monitors_never_spill(self):
+        for bounds in ((-1920, 0, 0, 1080), (0, -2160, 3840, 0), (0, 0, 40, 40)):
+            l, t, r, b = bounds
+            for x, y in ((l, t), (r-1, b-1), (l, b-1), (r-1, t)):
+                for a, c, w, h in locator.marker_rects(x, y, bounds):
+                    self.assertTrue(l <= a <= a+w <= r)
+                    self.assertTrue(t <= c <= c+h <= b)
+
+    def test_canvas_sizes_are_constant_while_cursor_moves_on_one_monitor(self):
+        bounds = (0, 0, 7680, 4320)
+        layouts = [locator.marker_canvases(x, y, bounds) for x, y in ((1, 1), (4000, 2000), (7679, 4319))]
+        self.assertEqual([[(w, h) for _, _, w, h in layout] for layout in layouts],
+                         [[(locator.ARM_WIDTH, 4320)]*2 + [(7680, locator.ARM_WIDTH)]*2]*3)
+
+
+class RenderingTests(unittest.TestCase):
+    def test_texture_is_periodic_transparent_and_premultiplied(self):
+        data = locator.stripe_pixels(37, 35)
+        self.assertEqual(len(data), 37*35*4)
+        self.assertEqual(data[:37*4], data[16*37*4:17*37*4])
+        # 藍底透明度提高：RGB(90,175,240)/96；紅線仍為 RGB(255,51,51)/190。
+        self.assertEqual(data[4*5:4*6], bytes((90, 65, 33, 96)))
+        self.assertEqual(data[:4], bytes((61, 55, 198, 214)))
+        self.assertNotIn(b'\0\0\0\0', [data[i:i+4] for i in range(0, len(data), 4)])
+        for i in range(0, len(data), 4):
+            b, g, r, a = data[i:i+4]
+            self.assertIn(a, (96, 214))
+            self.assertTrue(b <= a and g <= a and r <= a)
+
+    def test_motion_reuses_uploaded_pixels_including_equal_size_monitor_switch(self):
+        app = locator.MouseLocator()
+        app.windows = [1, 2, 3, 4]
+        with patch.object(locator, 'upload_stripes') as upload, \
+                patch.object(locator.gdi32, 'CreateRectRgn', return_value=1), \
+                patch.object(locator.user32, 'SetWindowRgn', return_value=1), \
+                patch.object(locator.user32, 'SetWindowPos', return_value=1), \
+                patch.object(locator.user32, 'ShowWindow'):
+            for x in range(100, 1000, 3):
+                app._render(x, 500, (0, 0, 3840, 2160))
+            self.assertEqual(upload.call_count, 2)
+            app._render(-1000, 500, (-3840, 0, 0, 2160))
+            self.assertEqual(upload.call_count, 2)
+            app._render(5000, 1000, (0, 0, 7680, 4320))
+            self.assertEqual(upload.call_count, 4)
+
+
+if __name__ == '__main__':
+    unittest.main()

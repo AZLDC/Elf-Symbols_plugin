@@ -21,7 +21,9 @@ import subprocess
 import sys
 sys.dont_write_bytecode = True
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODUEL_DIR = os.path.join(BASE_DIR, "moduel")
+# 插件保留在 exe 旁，讓打包版也能透過移動檔案啟用／停用。
+PLUGIN_BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else BASE_DIR
+MODUEL_DIR = os.path.join(PLUGIN_BASE_DIR, "moduel")
 # 匯入 time 供排程、計時與重試控制
 import time
 # 匯入 threading 建立背景計時器與非同步操作
@@ -102,6 +104,9 @@ def _load_moduel_plugins() -> None:
     """掃描 moduel 資料夾並載入可用擴充模組"""
     if not os.path.isdir(MODUEL_DIR):
         return
+
+    if PLUGIN_BASE_DIR not in sys.path:
+        sys.path.insert(0, PLUGIN_BASE_DIR)
 
     try:
         entries = sorted(os.listdir(MODUEL_DIR))

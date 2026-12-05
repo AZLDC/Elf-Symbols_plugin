@@ -1,0 +1,131 @@
+"""真實 Win32 視窗整合檢查；不送出輸入、不移動使用者的游標。"""
+import ctypes
+from ctypes import wintypes as wt
+import time
+import threading
+import unittest
+
+from test_mouse_locator import locator
+from unittest.mock import patch
+
+
+class WindowTests(unittest.TestCase):
+    def test_native_4k_8k_motion_does_not_reupload_pixels(self):
+        done = threading.Event()
+        samples = []
+        class Probe(locator.MouseLocator):
+            def _tick(self):
+                if done.is_set():
+                    return
+                try:
+                    for width, height in ((3840, 2160), (7680, 4320)):
+                        bounds = (0, 0, width, height)
+                        self._render(width//2, height//2, bounds)  # 預先建立原生圖層
+                        with patch.object(locator, 'upload_stripes', wraps=locator.upload_stripes) as upload:
+                            durations = []
+                            cpu_started = time.thread_time()
+                            for i in range(240):
+                                started = time.perf_counter()
+                                self._render(100+i*7, 100+i*3, bounds)
+                                durations.append(time.perf_counter()-started)
+                            samples.append((width, upload.call_count, durations,
+                                            time.thread_time()-cpu_started))
+                finally:
+                    done.set()
+        app = Probe()
+        move = locator.user32.SetWindowPos
+        def hidden_move(hwnd, after, x, y, w, h, flags):
+            # 真實原生更新成本測量；不將測試用 8K 畫布顯示在使用者桌面。
+            return move(hwnd, after, x, y, w, h, flags & ~0x0040)
+        try:
+            with patch.object(locator.user32, 'SetWindowPos', side_effect=hidden_move):
+                app.start()
+                self.assertTrue(done.wait(10), 'native motion probe timed out')
+                app.stop()
+            self.assertIsNone(app._error)
+            self.assertEqual(len(samples), 2)
+            for width, uploads, durations, cpu in samples:
+                self.assertEqual(uploads, 0)
+                print('Native hidden {}px: 240 updates, mean {:.3f}ms, p95 {:.3f}ms, CPU {:.3f}ms/update, 0 uploads'.format(
+                    width, sum(durations)/len(durations)*1000, sorted(durations)[227]*1000,
+                    cpu/len(durations)*1000))
+        finally:
+            app.stop()
+
+    def test_hidden_toggle_geometry_styles_focus_and_cleanup(self):
+        u = locator.user32
+        locator._bind(u, 'IsWindowVisible', wt.BOOL, wt.HWND)
+        locator._bind(u, 'IsWindow', wt.BOOL, wt.HWND)
+        locator._bind(u, 'GetWindowLongW', wt.LONG, wt.HWND, ctypes.c_int)
+        locator._bind(u, 'GetForegroundWindow', wt.HWND)
+        locator._bind(u, 'GetWindowRect', wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
+        locator._bind(u, 'GetWindowRgn', ctypes.c_int, wt.HWND, wt.HANDLE)
+        locator._bind(locator.gdi32, 'GetRgnBox', ctypes.c_int, wt.HANDLE, ctypes.POINTER(wt.RECT))
+        app = locator.MouseLocator()
+        old_dpi = u.SetThreadDpiAwarenessContext(wt.HANDLE(-4))
+        try:
+            foreground = u.GetForegroundWindow()
+            self.assertTrue(app.start())
+            self.assertFalse(app.start())
+            handles = list(app.windows)
+            self.assertEqual(len(handles), 4)
+            self.assertTrue(all(not u.IsWindowVisible(h) for h in handles))
+            for h in handles:
+                self.assertEqual(u.GetWindowLongW(h, -20) & locator.OVERLAY_STYLE,
+                                 locator.OVERLAY_STYLE)
+            # Feed genuine keyboard event objects through the installed handler,
+            # without injecting keys into the user's desktop.
+            for kind, code, name in (
+                ('down', 70, 'scroll lock'), ('up', 70, 'scroll lock'),
+                ('down', 70, 'scroll lock'), ('up', 70, 'scroll lock'),
+                ('down', 29, 'left ctrl'), ('up', 29, 'left ctrl'),
+            ):
+                app._on_key(locator.keyboard.KeyboardEvent(kind, code, name=name))
+            deadline = time.monotonic() + 2
+            while (app._last_position is None or not all(u.IsWindowVisible(h) for h in handles)) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(all(u.IsWindowVisible(h) for h in handles))
+            self.assertEqual(u.GetForegroundWindow(), foreground)
+            # 四個 SetWindowPos 與座標更新不是原子操作，等候一致快照。
+            deadline = time.monotonic() + 2
+            while True:
+                point = app._last_position
+                bounds = app._last_bounds
+                actual = []
+                for h in handles:
+                    rect = wt.RECT()
+                    self.assertTrue(u.GetWindowRect(h, ctypes.byref(rect)))
+                    region = locator.gdi32.CreateRectRgn(0, 0, 0, 0)
+                    try:
+                        self.assertNotEqual(u.GetWindowRgn(h, region), 0)
+                        box = wt.RECT()
+                        locator.gdi32.GetRgnBox(region, ctypes.byref(box))
+                        # 空臂的 region 沒有有效位置，只比較非空臂。
+                        actual.append((rect.left + box.left, rect.top + box.top,
+                                       box.right-box.left, box.bottom-box.top))
+                    finally:
+                        locator.gdi32.DeleteObject(region)
+                expected = locator.marker_rects(*point, bounds) if point and bounds else ()
+                if point is not None and point == app._last_position and all(
+                        a == e if e[2] and e[3] else not a[2] or not a[3]
+                        for a, e in zip(actual, expected)) and len(expected) == 4:
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail('No consistent window/cursor geometry snapshot')
+                time.sleep(.01)
+            app.toggle()
+            deadline = time.monotonic() + 2
+            while any(u.IsWindowVisible(h) for h in handles) and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertTrue(all(not u.IsWindowVisible(h) for h in handles))
+        finally:
+            app.stop()
+            if old_dpi:
+                u.SetThreadDpiAwarenessContext(old_dpi)
+        self.assertFalse(app._thread.is_alive())
+        self.assertIsNone(app._error)
+        self.assertTrue(all(not u.IsWindow(h) for h in handles))
+
+
+if __name__ == '__main__':
+    unittest.main()
