@@ -110,12 +110,12 @@ class GeometryTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
-    def test_half_width_double_lines_keep_translucent_blue_fill(self):
-        self.assertEqual(locator.ARM_WIDTH, 14)
+    def test_exact_three_pixels_are_red_blue_red_in_both_directions(self):
+        self.assertEqual(locator.ARM_WIDTH, 3)
         background = bytes((90, 65, 33, 96))
-        line = bytes((23, 17, 8, 214))  # 黑線疊在藍底上的預乘 BGRA
-        for width, height, vertical in ((14, 37, True), (37, 14, False),
-                                        (14, 3, True), (3, 14, False)):
+        line = bytes((38, 38, 190, 190))  # 1px 半透明紅線的預乘 BGRA
+        for width, height, vertical in ((3, 37, True), (37, 3, False),
+                                        (3, 1, True), (1, 3, False)):
             data = locator.marker_pixels(width, height, vertical)
             self.assertEqual(len(data), width*height*4)
             for y in range(height):

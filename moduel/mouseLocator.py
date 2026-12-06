@@ -15,9 +15,9 @@ import keyboard
 
 
 GAP = 64                  # 游標與標記最近邊緣的距離（實體像素）
-ARM_WIDTH = 14
+ARM_WIDTH = 3             # 總寬 3px：紅 1px、藍 1px、紅 1px
 OPACITY = 190             # 雙直線透明度：0 全透明，255 不透明
-COLOR = 0x00000000        # Win32 COLORREF：黑色，兩側各一條 1px 直線
+COLOR = 0x003333FF        # Win32 COLORREF：紅色 RGB(255, 51, 51)
 BACKGROUND_COLOR = 0x00F0AF5A  # 淺藍底 RGB(90, 175, 240)
 BACKGROUND_OPACITY = 96       # 底色約 62% 透明，讓底下內容更容易看清
 SEQUENCE_TIMEOUT = 0.5
@@ -173,16 +173,14 @@ def monitor_bounds(x, y):
 
 
 def marker_pixels(width, height, vertical):
-    """淺藍底加兩側 1px 平行直線；預乘 BGRA，只在尺寸改變時建立。"""
+    """紅、藍、紅各 1px；預乘 BGRA，只在螢幕尺寸改變時建立。"""
     def premultiply(color, alpha):
         return bytes((((color >> 16) & 255)*alpha//255,
                       ((color >> 8) & 255)*alpha//255,
                       (color & 255)*alpha//255, alpha))
     background = premultiply(BACKGROUND_COLOR, BACKGROUND_OPACITY)
-    foreground = premultiply(COLOR, OPACITY)
-    # 在整塊藍底上疊雙直線（source-over），不是用線取代底色。
-    pixel = bytes(fg + (bg*(255-OPACITY)+127)//255
-                  for fg, bg in zip(foreground, background))
+    # 三條像素各自使用指定顏色與透明度，不將紅藍疊色。
+    pixel = premultiply(COLOR, OPACITY)
     if vertical:
         row = pixel if width == 1 else pixel + background*(width-2) + pixel
         return row*height
