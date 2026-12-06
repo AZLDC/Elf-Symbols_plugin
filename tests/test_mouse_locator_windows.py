@@ -10,6 +10,59 @@ from unittest.mock import patch
 
 
 class WindowTests(unittest.TestCase):
+    def test_stationary_marker_recovers_above_new_topmost_window_without_focus(self):
+        u = locator.user32
+        locator._bind(u, 'GetWindow', wt.HWND, wt.HWND, wt.UINT)
+        locator._bind(u, 'GetForegroundWindow', wt.HWND)
+        locator._bind(u, 'IsWindowVisible', wt.BOOL, wt.HWND)
+        point = wt.POINT()
+        self.assertTrue(u.GetCursorPos(ctypes.byref(point)))
+        def stationary(pointer):
+            pointer._obj.x, pointer._obj.y = point.x, point.y
+            return True
+        def is_above(a, b):
+            hwnd = u.GetWindow(b, 3)  # GW_HWNDPREV
+            for _ in range(1000):
+                if not hwnd:
+                    return False
+                if hwnd == a:
+                    return True
+                hwnd = u.GetWindow(hwnd, 3)
+            return False
+        app = locator.MouseLocator()
+        cover = None
+        try:
+            with patch.object(u, 'GetCursorPos', side_effect=stationary):
+                app.start()
+                app.toggle()
+                deadline = time.monotonic()+3
+                while app._last_position is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertIsNotNone(app._last_position)
+                handles = list(app.windows)
+                cover = u.CreateWindowExW(0x08000080, 'STATIC', 'Topmost regression probe',
+                                           0x80000000, 0, 0, 1, 1, None, None,
+                                           locator.kernel32.GetModuleHandleW(None), None)
+                self.assertTrue(cover)
+                # 暫停維護以確保測試視窗真的先排在全部標記上方，再解除。
+                with patch.object(app, '_keep_topmost', create=True):
+                    self.assertTrue(u.SetWindowPos(cover, wt.HWND(-1), 0, 0, 1, 1, 0x0010 | 0x0040))
+                    for h in handles:
+                        self.assertTrue(u.SetWindowPos(h, cover, 0, 0, 0, 0, 0x0013))
+                    self.assertTrue(all(is_above(cover, h) for h in handles))
+                    foreground = u.GetForegroundWindow()
+                with patch.object(locator, 'upload_markers', wraps=locator.upload_markers) as upload:
+                    deadline = time.monotonic()+3
+                    while not all(is_above(h, cover) for h in handles) and time.monotonic() < deadline:
+                        time.sleep(.02)
+                    self.assertTrue(all(is_above(h, cover) for h in handles))
+                    self.assertEqual(u.GetForegroundWindow(), foreground)
+                    upload.assert_not_called()
+        finally:
+            if cover:
+                u.DestroyWindow(cover)
+            app.stop()
+
     def test_native_4k_8k_motion_does_not_reupload_pixels(self):
         done = threading.Event()
         samples = []

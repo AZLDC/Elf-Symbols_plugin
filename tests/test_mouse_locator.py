@@ -110,19 +110,19 @@ class GeometryTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
-    def test_exact_three_pixels_are_red_blue_red_in_both_directions(self):
-        self.assertEqual(locator.ARM_WIDTH, 3)
+    def test_seven_pixel_pattern_has_two_blue_pixels_outside_each_red_line(self):
+        self.assertEqual(locator.ARM_WIDTH, 7)
         background = bytes((90, 65, 33, 96))
-        line = bytes((38, 38, 190, 190))  # 1px 半透明紅線的預乘 BGRA
-        for width, height, vertical in ((3, 37, True), (37, 3, False),
-                                        (3, 1, True), (1, 3, False)):
+        line = bytes((23, 23, 115, 115))  # 紅線提高至約55%透明
+        pattern = [background, background, line, background, line, background, background]
+        for width, height, vertical in ((7, 37, True), (37, 7, False),
+                                        (7, 1, True), (1, 7, False)):
             data = locator.marker_pixels(width, height, vertical)
             self.assertEqual(len(data), width*height*4)
             for y in range(height):
                 for x in range(width):
-                    edge = x in (0, width-1) if vertical else y in (0, height-1)
                     offset = (y*width+x)*4
-                    self.assertEqual(data[offset:offset+4], line if edge else background)
+                    self.assertEqual(data[offset:offset+4], pattern[x if vertical else y])
 
     def test_motion_reuses_uploaded_pixels_including_equal_size_monitor_switch(self):
         app = locator.MouseLocator()
@@ -139,6 +139,41 @@ class RenderingTests(unittest.TestCase):
             self.assertEqual(upload.call_count, 2)
             app._render(5000, 1000, (0, 0, 7680, 4320))
             self.assertEqual(upload.call_count, 4)
+
+
+class TopmostTests(unittest.TestCase):
+    def test_stationary_cursor_reasserts_topmost_without_repainting_or_moving(self):
+        app = locator.MouseLocator()
+        app.visible = app._shown = True
+        app.windows = [1, 2, 3, 4]
+        app._last_position = (100, 200)
+        def cursor(point):
+            point._obj.x, point._obj.y = 100, 200
+            return True
+        with patch.object(locator.user32, 'GetCursorPos', side_effect=cursor), \
+                patch.object(locator.user32, 'SetWindowPos', return_value=True) as move, \
+                patch.object(app, '_render') as render, \
+                patch.object(locator, 'upload_markers') as upload, \
+                patch.object(locator.time, 'monotonic', return_value=100) as now:
+            app._tick()
+            self.assertEqual(move.call_count, 4)
+            for args, _ in move.call_args_list:
+                self.assertEqual(args[1].value, locator.wt.HWND(-1).value)
+                self.assertEqual(args[-1] & (0x0001 | 0x0002 | 0x0010), 0x0013)
+                self.assertEqual(args[-1] & 0x0040, 0)  # 不改顯示狀態
+            now.return_value = 100.01
+            app._tick()
+            self.assertEqual(move.call_count, 4)  # 不每幀搶置頂
+            now.return_value = 101
+            app._tick()
+            self.assertEqual(move.call_count, 8)
+            render.assert_not_called()
+            upload.assert_not_called()
+            app.visible = False
+            with patch.object(app, '_hide'):
+                now.return_value = 102
+                app._tick()
+            self.assertEqual(move.call_count, 8)
 
 
 if __name__ == '__main__':

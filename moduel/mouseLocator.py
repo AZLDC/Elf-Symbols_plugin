@@ -15,13 +15,14 @@ import keyboard
 
 
 GAP = 64                  # 游標與標記最近邊緣的距離（實體像素）
-ARM_WIDTH = 3             # 總寬 3px：紅 1px、藍 1px、紅 1px
-OPACITY = 190             # 雙直線透明度：0 全透明，255 不透明
+ARM_WIDTH = 7             # 淺藍 2px、紅 1px、藍 1px、紅 1px、淺藍 2px
+OPACITY = 115             # 紅線約55%透明；0 全透明，255 不透明
 COLOR = 0x003333FF        # Win32 COLORREF：紅色 RGB(255, 51, 51)
 BACKGROUND_COLOR = 0x00F0AF5A  # 淺藍底 RGB(90, 175, 240)
 BACKGROUND_OPACITY = 96       # 底色約 62% 透明，讓底下內容更容易看清
 SEQUENCE_TIMEOUT = 0.5
 FRAME_MS = 16
+TOPMOST_INTERVAL_SEC = 0.5  # 靜止時只維護層級，不重畫圖像
 
 
 class Sequence:
@@ -173,19 +174,20 @@ def monitor_bounds(x, y):
 
 
 def marker_pixels(width, height, vertical):
-    """紅、藍、紅各 1px；預乘 BGRA，只在螢幕尺寸改變時建立。"""
+    """中央紅藍紅各 1px，外側各 2px 淺藍；預乘 BGRA。"""
     def premultiply(color, alpha):
         return bytes((((color >> 16) & 255)*alpha//255,
                       ((color >> 8) & 255)*alpha//255,
                       (color & 255)*alpha//255, alpha))
     background = premultiply(BACKGROUND_COLOR, BACKGROUND_OPACITY)
-    # 三條像素各自使用指定顏色與透明度，不將紅藍疊色。
+    # 每條像素各自使用指定顏色與透明度，不將紅藍疊色。
     pixel = premultiply(COLOR, OPACITY)
+    cross = width if vertical else height
+    red_positions = (cross//2-1, cross//2+1)
+    pattern = [pixel if i in red_positions else background for i in range(cross)]
     if vertical:
-        row = pixel if width == 1 else pixel + background*(width-2) + pixel
-        return row*height
-    row = pixel*width
-    return row if height == 1 else row + background*(width*(height-2)) + row
+        return b''.join(pattern)*height
+    return b''.join(row*width for row in pattern)
 
 
 def upload_markers(handles, width, height, vertical):
@@ -237,6 +239,7 @@ class MouseLocator:
         self._last_bounds = None
         self._surface_size = None
         self._shown = False
+        self._last_topmost = 0.0
 
     def toggle(self):
         self._commands.put('toggle')
@@ -281,11 +284,23 @@ class MouseLocator:
             return
         position = (point.x, point.y)
         if position == self._last_position:
+            self._keep_topmost()
             return
         bounds = monitor_bounds(*position)
         self._render(*position, bounds)
         self._last_bounds = bounds
         self._last_position = position
+
+    def _keep_topmost(self):
+        now = time.monotonic()
+        if not self._shown or now-self._last_topmost < TOPMOST_INTERVAL_SEC:
+            return
+        for hwnd in self.windows:
+            if not user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0,
+                                       0x0001 | 0x0002 | 0x0010 | 0x0200):
+                raise ctypes.WinError(ctypes.get_last_error())
+            # NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER；不更動顯示狀態。
+        self._last_topmost = now
 
     def _hide(self):
         if self._shown:
@@ -318,6 +333,7 @@ class MouseLocator:
                 raise ctypes.WinError(ctypes.get_last_error())
             # SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE：只移動，不重建像素。
         self._shown = True
+        self._last_topmost = time.monotonic()
 
     def _wndproc(self, hwnd, message, wparam, lparam):
         try:
