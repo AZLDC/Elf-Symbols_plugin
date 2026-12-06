@@ -27,7 +27,7 @@ class SequenceTests(unittest.TestCase):
         for start in (0, 1):
             self.scroll(start)
             self.scroll(start + .1)
-            self.assertTrue(self.key('left ctrl', start + .2))
+            self.assertEqual(self.key('left ctrl', start + .2), 'follow')
             self.assertFalse(self.key('left ctrl', start + .21))
             self.key('left ctrl', start + .3, 'up')
 
@@ -36,7 +36,22 @@ class SequenceTests(unittest.TestCase):
             self.setUp()
             self.scroll(0)
             self.scroll(.1)
-            self.assertTrue(self.key(name, .2))
+            self.assertEqual(self.key(name, .2), 'follow')
+
+    def test_alt_selects_center_mode_once_per_press(self):
+        for name in ('alt', 'left alt', 'right alt'):
+            self.setUp()
+            self.scroll(0)
+            self.scroll(.1)
+            self.assertEqual(self.key(name, .2), 'center')
+            self.assertFalse(self.key(name, .21))
+
+    def test_alt_without_sequence_or_after_timeout_does_not_select_mode(self):
+        self.assertFalse(self.key('alt', 0))
+        self.key('alt', .01, 'up')
+        self.scroll(.1)
+        self.scroll(.2)
+        self.assertFalse(self.key('alt', .7))
 
     def test_repeat_is_not_a_second_scroll(self):
         self.key('scroll lock', 0)
@@ -147,6 +162,7 @@ class TopmostTests(unittest.TestCase):
         app.visible = app._shown = True
         app.windows = [1, 2, 3, 4]
         app._last_position = (100, 200)
+        app._last_cursor_position = (100, 200)
         def cursor(point):
             point._obj.x, point._obj.y = 100, 200
             return True
@@ -174,6 +190,60 @@ class TopmostTests(unittest.TestCase):
                 now.return_value = 102
                 app._tick()
             self.assertEqual(move.call_count, 8)
+
+
+class ModeTests(unittest.TestCase):
+    def test_same_mode_toggles_other_mode_preserves_visibility(self):
+        for current in ('follow', 'center'):
+            for visible in (False, True):
+                for requested in ('follow', 'center'):
+                    with self.subTest(current=current, visible=visible, requested=requested):
+                        app = locator.MouseLocator()
+                        app.mode, app.visible = current, visible
+                        app.toggle(requested)
+                        with patch.object(locator.user32, 'GetCursorPos', return_value=False), \
+                                patch.object(app, '_hide'):
+                            app._tick()
+                        self.assertEqual(app.mode, requested)
+                        self.assertEqual(app.visible, not visible if requested == current else visible)
+
+    def test_center_tracks_current_monitor_and_skips_motion_within_monitor(self):
+        app = locator.MouseLocator()
+        app.mode, app.visible = 'center', True
+        cursor = [100, 200]
+        def current(point):
+            point._obj.x, point._obj.y = cursor
+            return True
+        first = (0, 0, 1920, 1080)
+        second = (-2560, -200, 0, 1240)
+        with patch.object(locator.user32, 'GetCursorPos', side_effect=current), \
+                patch.object(locator, 'monitor_bounds', side_effect=lambda x, y: second if x < 0 else first), \
+                patch.object(app, '_render') as render, \
+                patch.object(app, '_keep_topmost') as keep:
+            app._tick()
+            render.assert_called_once_with(960, 540, first)
+            cursor[:] = [1500, 900]
+            app._tick()
+            self.assertEqual(render.call_count, 1)
+            keep.assert_called_once()
+            cursor[:] = [-2200, 700]
+            app._tick()
+            self.assertEqual(render.call_args.args, (-1280, 520, second))
+            self.assertEqual(app._last_position, (-1280, 520))
+            # 切到跟隨模式：不改顯示狀態，當幀回到游標位置。
+            app.toggle('follow')
+            app._tick()
+            self.assertTrue(app.visible)
+            self.assertEqual(render.call_args.args, (-2200, 700, second))
+
+    def test_queued_mode_switches_apply_in_order(self):
+        app = locator.MouseLocator()  # follow + hidden
+        for mode in ('center', 'center', 'follow', 'follow'):
+            app.toggle(mode)
+        with patch.object(app, '_hide'):
+            app._tick()
+        self.assertEqual(app.mode, 'follow')
+        self.assertFalse(app.visible)
 
 
 if __name__ == '__main__':

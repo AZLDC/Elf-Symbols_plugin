@@ -10,6 +10,60 @@ from unittest.mock import patch
 
 
 class WindowTests(unittest.TestCase):
+    def test_real_key_events_switch_modes_without_toggling_visibility(self):
+        u = locator.user32
+        locator._bind(u, 'IsWindowVisible', wt.BOOL, wt.HWND)
+        locator._bind(u, 'GetWindowRect', wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
+        old_dpi = u.SetThreadDpiAwarenessContext(wt.HANDLE(-4))
+        point = wt.POINT()
+        self.assertTrue(u.GetCursorPos(ctypes.byref(point)))
+        bounds = locator.monitor_bounds(point.x, point.y)
+        center = ((bounds[0]+bounds[2])//2, (bounds[1]+bounds[3])//2)
+        def stationary(pointer):
+            pointer._obj.x, pointer._obj.y = point.x, point.y
+            return True
+        app = locator.MouseLocator()
+        def sequence(name, code):
+            for kind, keycode, keyname in (
+                ('down', 70, 'scroll lock'), ('up', 70, 'scroll lock'),
+                ('down', 70, 'scroll lock'), ('up', 70, 'scroll lock'),
+                ('down', code, name), ('up', code, name),
+            ):
+                app._on_key(locator.keyboard.KeyboardEvent(kind, keycode, name=keyname))
+        def wait_state(mode, visible, anchor=None):
+            deadline = time.monotonic()+3
+            while time.monotonic() < deadline:
+                if (app.mode == mode and app.visible == visible
+                        and all(bool(u.IsWindowVisible(h)) == visible for h in app.windows)
+                        and (not visible or app._last_position == anchor)):
+                    return
+                time.sleep(.01)
+            self.fail('Mode/visibility did not reach {} {}'.format(mode, visible))
+        try:
+            with patch.object(u, 'GetCursorPos', side_effect=stationary):
+                app.start()
+                sequence('alt', 56)
+                wait_state('center', False)  # 切模式仍隱藏
+                sequence('alt', 56)
+                wait_state('center', True, center)
+                rect = wt.RECT()
+                self.assertTrue(u.GetWindowRect(app.windows[0], ctypes.byref(rect)))
+                self.assertEqual(rect.left, center[0]-locator.ARM_WIDTH//2)
+                with patch.object(locator, 'upload_markers', wraps=locator.upload_markers) as upload:
+                    sequence('ctrl', 29)
+                    wait_state('follow', True, (point.x, point.y))  # 切模式仍顯示
+                    self.assertTrue(u.GetWindowRect(app.windows[0], ctypes.byref(rect)))
+                    self.assertEqual(rect.left, point.x-locator.ARM_WIDTH//2)
+                    sequence('ctrl', 29)
+                    wait_state('follow', False)
+                    sequence('alt', 56)
+                    wait_state('center', False)
+                    upload.assert_not_called()
+        finally:
+            app.stop()
+            if old_dpi:
+                u.SetThreadDpiAwarenessContext(old_dpi)
+
     def test_stationary_marker_recovers_above_new_topmost_window_without_focus(self):
         u = locator.user32
         locator._bind(u, 'GetWindow', wt.HWND, wt.HWND, wt.UINT)

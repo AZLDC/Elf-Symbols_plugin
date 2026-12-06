@@ -44,6 +44,15 @@ Files: build_release.bat; README.md.
 
 ## Execution ledger
 
+### Follow-up: 跟隨模式與螢幕中心模式
+
+- [x] 依使用者完整規則直接實作；先寫Alt序列、8種模式/顯示狀態組合、連續命令與跨負座標螢幕測試，確認舊版失敗。
+- [x] Sequence.feed輸出模式，toggle(mode=None)僅入列，視窗執行緒按序套用「同模式toggle、異模式保持visible」。
+- [x] 分開游標座標與繪圖anchor快取；中心模式在同螢幕移動不重繪，跨螢幕選取新中心；保留顯示變更失效與既有置頂維護。
+- [x] 原生測試以keyboard事件物件驗證Alt/Ctrl切模式、顯隱、真實視窗中心位置與零重傳；不注入系統按鍵或移動實體滑鼠。
+- [x] 完整25項回歸通過；獨立審查確認一般Ctrl/Alt流程無功能回歸，提交codex/plugins。
+- 審查記錄：AltGr鍵盤配置可能先送合成Ctrl，未納入這次一般Alt快捷鍵驗證，不擴充鍵盤hook處理。
+
 ### Follow-up: 紅線透明度與外側淺藍區塊
 
 - [x] 逐像素測試先確認原3px不符合新圖樣。

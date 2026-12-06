@@ -1,4 +1,6 @@
-"""滑鼠定位玩具：Scroll Lock、Scroll Lock、Ctrl 切換四向半透明標記。
+"""滑鼠定位玩具：Scroll、Scroll、Ctrl 跟隨；Scroll、Scroll、Alt 螢幕中心。
+
+同模式快捷鍵切換顯示；不同模式快捷鍵只切模式，保留顯示狀態。
 
 放在 moduel 即隨主程式載入；移至 moduel/off 後重啟即可停用。
 僅讀取游標座標，不攔截鍵盤、滑鼠，也不修改系統游標。
@@ -50,9 +52,14 @@ class Sequence:
             else:
                 self.count = 2
             return False
-        matched = self.count == 2 and name in ('ctrl', 'left ctrl', 'right ctrl')
+        mode = False
+        if self.count == 2:
+            if name in ('ctrl', 'left ctrl', 'right ctrl'):
+                mode = 'follow'
+            elif name in ('alt', 'left alt', 'right alt'):
+                mode = 'center'
         self.count = 0
-        return matched
+        return mode
 
 
 def marker_canvases(x, y, bounds):
@@ -230,24 +237,28 @@ class MouseLocator:
     def __init__(self):
         self.windows = []
         self.visible = False
+        self.mode = 'follow'
         self._commands = queue.SimpleQueue()
         self._ready = threading.Event()
         self._thread = None
         self._error = None
         self._sequence = Sequence()
         self._last_position = None
+        self._last_cursor_position = None
         self._last_bounds = None
         self._surface_size = None
         self._shown = False
         self._last_topmost = 0.0
 
-    def toggle(self):
-        self._commands.put('toggle')
+    def toggle(self, mode=None):
+        """由視窗執行緒按序處理；None 表示切換目前模式的顯示狀態。"""
+        self._commands.put(mode)
 
     def _on_key(self, event):
-        if self._sequence.feed((event.name or '').lower(), event.event_type,
-                               event.scan_code, time.monotonic()):
-            self.toggle()
+        mode = self._sequence.feed((event.name or '').lower(), event.event_type,
+                                   event.scan_code, time.monotonic())
+        if mode:
+            self.toggle(mode)
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -270,8 +281,11 @@ class MouseLocator:
 
     def _tick(self):
         while not self._commands.empty():
-            self._commands.get_nowait()
-            self.visible = not self.visible
+            mode = self._commands.get_nowait()
+            if mode is None or mode == self.mode:
+                self.visible = not self.visible
+            else:
+                self.mode = mode
             self._last_position = None
         if not self.visible:
             self._hide()
@@ -283,13 +297,24 @@ class MouseLocator:
             self._last_position = None
             return
         position = (point.x, point.y)
-        if position == self._last_position:
+        if position == self._last_cursor_position and self._last_position is not None:
             self._keep_topmost()
             return
         bounds = monitor_bounds(*position)
-        self._render(*position, bounds)
+        if self.mode == 'center':
+            left, top, right, bottom = bounds
+            anchor = ((left+right)//2, (top+bottom)//2)
+        else:
+            anchor = position
+        if anchor == self._last_position and bounds == self._last_bounds:
+            # 中心模式在同一螢幕移動時只更新游標快取，沿用圖層和位置。
+            self._last_cursor_position = position
+            self._keep_topmost()
+            return
+        self._render(*anchor, bounds)
         self._last_bounds = bounds
-        self._last_position = position
+        self._last_cursor_position = position
+        self._last_position = anchor
 
     def _keep_topmost(self):
         now = time.monotonic()
