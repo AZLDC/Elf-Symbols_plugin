@@ -15,9 +15,9 @@ import keyboard
 
 
 GAP = 64                  # 游標與標記最近邊緣的距離（實體像素）
-ARM_WIDTH = 28
-OPACITY = 190             # 紅線透明度：0 全透明，255 不透明
-COLOR = 0x003333FF        # Win32 COLORREF：紅色 RGB(255, 51, 51)
+ARM_WIDTH = 14
+OPACITY = 190             # 雙直線透明度：0 全透明，255 不透明
+COLOR = 0x00000000        # Win32 COLORREF：黑色，兩側各一條 1px 直線
 BACKGROUND_COLOR = 0x00F0AF5A  # 淺藍底 RGB(90, 175, 240)
 BACKGROUND_OPACITY = 96       # 底色約 62% 透明，讓底下內容更容易看清
 SEQUENCE_TIMEOUT = 0.5
@@ -172,26 +172,25 @@ def monitor_bounds(x, y):
     return left, top, left+width, top+height
 
 
-def stripe_pixels(width, height):
-    """16px 重複紋理，預乘 BGRA；只在螢幕尺寸改變時建立。"""
+def marker_pixels(width, height, vertical):
+    """淺藍底加兩側 1px 平行直線；預乘 BGRA，只在尺寸改變時建立。"""
     def premultiply(color, alpha):
         return bytes((((color >> 16) & 255)*alpha//255,
                       ((color >> 8) & 255)*alpha//255,
                       (color & 255)*alpha//255, alpha))
     background = premultiply(BACKGROUND_COLOR, BACKGROUND_OPACITY)
     foreground = premultiply(COLOR, OPACITY)
-    # 在整塊藍底上疊紅線（source-over），不是用紅線取代底色。
+    # 在整塊藍底上疊雙直線（source-over），不是用線取代底色。
     pixel = bytes(fg + (bg*(255-OPACITY)+127)//255
                   for fg, bg in zip(foreground, background))
-    rows = []
-    for y in range(16):
-        tile = b''.join(pixel if (x+y) % 16 < 3 else background for x in range(16))
-        rows.append((tile * ((width+15)//16))[:width*4])
-    block = b''.join(rows)
-    return block * (height//16) + b''.join(rows[:height % 16])
+    if vertical:
+        row = pixel if width == 1 else pixel + background*(width-2) + pixel
+        return row*height
+    row = pixel*width
+    return row if height == 1 else row + background*(width*(height-2)) + row
 
 
-def upload_stripes(handles, width, height):
+def upload_markers(handles, width, height, vertical):
     """同方向兩臂共用來源 DIB，上傳後由 Windows 保留像素；即刻釋放來源。"""
     dc = gdi32.CreateCompatibleDC(None)
     bitmap = old = None
@@ -207,7 +206,7 @@ def upload_stripes(handles, width, height):
         if not bitmap:
             raise ctypes.WinError(ctypes.get_last_error())
         old = gdi32.SelectObject(dc, bitmap)
-        pixels = stripe_pixels(width, height)
+        pixels = marker_pixels(width, height, vertical)
         ctypes.memmove(bits, pixels, len(pixels))
         size, source = wt.SIZE(width, height), wt.POINT(0, 0)
         blend = BLENDFUNCTION(0, 0, 255, 1)  # AC_SRC_OVER / AC_SRC_ALPHA
@@ -301,8 +300,8 @@ class MouseLocator:
         size = right-left, bottom-top
         if size != self._surface_size:
             self._hide()
-            upload_stripes(self.windows[:2], ARM_WIDTH, size[1])
-            upload_stripes(self.windows[2:], size[0], ARM_WIDTH)
+            upload_markers(self.windows[:2], ARM_WIDTH, size[1], True)
+            upload_markers(self.windows[2:], size[0], ARM_WIDTH, False)
             self._surface_size = size
         for hwnd, canvas, visible in zip(self.windows, marker_canvases(x, y, bounds),
                                          marker_rects(x, y, bounds)):

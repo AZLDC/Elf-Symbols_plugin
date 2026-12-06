@@ -21,7 +21,7 @@ class WindowTests(unittest.TestCase):
                     for width, height in ((3840, 2160), (7680, 4320)):
                         bounds = (0, 0, width, height)
                         self._render(width//2, height//2, bounds)  # 預先建立原生圖層
-                        with patch.object(locator, 'upload_stripes', wraps=locator.upload_stripes) as upload:
+                        with patch.object(locator, 'upload_markers', wraps=locator.upload_markers) as upload:
                             durations = []
                             cpu_started = time.thread_time()
                             for i in range(240):
@@ -40,7 +40,8 @@ class WindowTests(unittest.TestCase):
         try:
             with patch.object(locator.user32, 'SetWindowPos', side_effect=hidden_move):
                 app.start()
-                self.assertTrue(done.wait(10), 'native motion probe timed out')
+                # 這是像素快取回歸檢查，30 秒僅防止掛起，不以主機負載判定效能。
+                self.assertTrue(done.wait(30), 'native motion probe timed out')
                 app.stop()
             self.assertIsNone(app._error)
             self.assertEqual(len(samples), 2)

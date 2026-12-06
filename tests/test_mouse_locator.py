@@ -110,23 +110,24 @@ class GeometryTests(unittest.TestCase):
 
 
 class RenderingTests(unittest.TestCase):
-    def test_texture_is_periodic_transparent_and_premultiplied(self):
-        data = locator.stripe_pixels(37, 35)
-        self.assertEqual(len(data), 37*35*4)
-        self.assertEqual(data[:37*4], data[16*37*4:17*37*4])
-        # 藍底透明度提高：RGB(90,175,240)/96；紅線仍為 RGB(255,51,51)/190。
-        self.assertEqual(data[4*5:4*6], bytes((90, 65, 33, 96)))
-        self.assertEqual(data[:4], bytes((61, 55, 198, 214)))
-        self.assertNotIn(b'\0\0\0\0', [data[i:i+4] for i in range(0, len(data), 4)])
-        for i in range(0, len(data), 4):
-            b, g, r, a = data[i:i+4]
-            self.assertIn(a, (96, 214))
-            self.assertTrue(b <= a and g <= a and r <= a)
+    def test_half_width_double_lines_keep_translucent_blue_fill(self):
+        self.assertEqual(locator.ARM_WIDTH, 14)
+        background = bytes((90, 65, 33, 96))
+        line = bytes((23, 17, 8, 214))  # 黑線疊在藍底上的預乘 BGRA
+        for width, height, vertical in ((14, 37, True), (37, 14, False),
+                                        (14, 3, True), (3, 14, False)):
+            data = locator.marker_pixels(width, height, vertical)
+            self.assertEqual(len(data), width*height*4)
+            for y in range(height):
+                for x in range(width):
+                    edge = x in (0, width-1) if vertical else y in (0, height-1)
+                    offset = (y*width+x)*4
+                    self.assertEqual(data[offset:offset+4], line if edge else background)
 
     def test_motion_reuses_uploaded_pixels_including_equal_size_monitor_switch(self):
         app = locator.MouseLocator()
         app.windows = [1, 2, 3, 4]
-        with patch.object(locator, 'upload_stripes') as upload, \
+        with patch.object(locator, 'upload_markers') as upload, \
                 patch.object(locator.gdi32, 'CreateRectRgn', return_value=1), \
                 patch.object(locator.user32, 'SetWindowRgn', return_value=1), \
                 patch.object(locator.user32, 'SetWindowPos', return_value=1), \
