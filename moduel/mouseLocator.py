@@ -2,10 +2,10 @@
 
 同模式快捷鍵切換顯示；不同模式快捷鍵只切模式，保留顯示狀態。
 
-放在 moduel 即隨主程式載入；移至 moduel/off 後重啟即可停用。
+連同同名.plugin.json由主程式登錄；每次啟用讀新版，隱藏即結束程序。
+控制調度及托盤統一歸主程式，worker不另外安裝管理快捷鍵。
 僅讀取游標座標，不攔截鍵盤、滑鼠，也不修改系統游標。
 """
-import atexit
 import ctypes
 from ctypes import wintypes as wt
 import queue
@@ -255,7 +255,8 @@ def position_windows(positions, flags):
 
 
 class MouseLocator:
-    def __init__(self):
+    def __init__(self, listen_keyboard=True):
+        self.listen_keyboard = listen_keyboard
         self.windows = []
         self.visible = False
         self.mode = 'follow'
@@ -274,6 +275,12 @@ class MouseLocator:
     def toggle(self, mode=None):
         """由視窗執行緒按序處理；None 表示切換目前模式的顯示狀態。"""
         self._commands.put(mode)
+
+    def select_mode(self, mode):
+        """主程式已決定只切模式，worker不可再切換顯隱。"""
+        if mode not in ('follow', 'center'):
+            raise ValueError('未知滑鼠定位模式：'+str(mode))
+        self._commands.put(('mode', mode))
 
     def _on_key(self, event):
         mode = self._sequence.feed((event.name or '').lower(), event.event_type,
@@ -302,11 +309,13 @@ class MouseLocator:
 
     def _tick(self):
         while not self._commands.empty():
-            mode = self._commands.get_nowait()
-            if mode is None or mode == self.mode:
+            command = self._commands.get_nowait()
+            if isinstance(command, tuple):
+                self.mode = command[1]
+            elif command is None or command == self.mode:
                 self.visible = not self.visible
             else:
-                self.mode = mode
+                self.mode = command
             self._last_position = None
         if not self.visible:
             self._hide()
@@ -440,7 +449,8 @@ class MouseLocator:
                 self.windows.append(hwnd)
             if not user32.SetTimer(self.windows[0], 1, FRAME_MS, None):
                 raise ctypes.WinError(ctypes.get_last_error())
-            hook = keyboard.hook(self._on_key, suppress=False)
+            if self.listen_keyboard:
+                hook = keyboard.hook(self._on_key, suppress=False)
             self._ready.set()
             msg = wt.MSG()
             while True:
@@ -472,12 +482,27 @@ class MouseLocator:
             self._ready.set()
 
 
-if __name__ == '__main__' or __name__.startswith('moduel.'):
-    _locator = MouseLocator()
-    atexit.register(_locator.stop)
-    _locator.start()
-    if __name__ == '__main__':
-        try:
-            _locator._thread.join()
-        except KeyboardInterrupt:
-            _locator.stop()
+class PluginController:
+    def __init__(self, mode):
+        if mode not in ('follow', 'center'):
+            raise ValueError('未知滑鼠定位模式：'+str(mode))
+        self.locator = MouseLocator(listen_keyboard=False)
+        self.locator.mode = mode
+        self.locator.visible = True
+        self.locator.start()
+
+    def set_mode(self, mode):
+        self.locator.select_mode(mode)
+
+    def stop(self):
+        self.locator.stop()
+        if self.locator._thread and self.locator._thread.is_alive():
+            raise RuntimeError('滑鼠插件尚未停止')
+
+
+def start_plugin(mode):
+    return PluginController(mode)
+
+
+if __name__ == '__main__':
+    raise SystemExit('請使用主程式 Elf-Symbols_plugin.pyw 的托盤或快捷鍵啟用滑鼠插件。')

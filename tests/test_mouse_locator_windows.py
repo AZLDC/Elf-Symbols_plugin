@@ -10,6 +10,76 @@ from unittest.mock import patch
 
 
 class WindowTests(unittest.TestCase):
+    def test_managed_mouse_controller_does_not_install_its_own_keyboard_hook(self):
+        with patch.object(locator.keyboard, 'hook') as hook:
+            controller = locator.start_plugin('center')
+            try:
+                hook.assert_not_called()
+                controller.set_mode('center')  # setter不可把相同模式當成隱藏
+                controller.set_mode('follow')
+                controller.set_mode('center')
+                deadline = time.monotonic()+3
+                while controller.locator._last_position is None and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(controller.locator.visible)
+                self.assertEqual(controller.locator.mode, 'center')
+            finally:
+                controller.stop()
+            self.assertFalse(controller.locator._thread.is_alive())
+            self.assertEqual(controller.locator.windows, [])
+
+    def test_host_closes_real_mouse_windows_and_reopens_fresh_worker(self):
+        from pathlib import Path
+        from plugin_runtime import PluginManager
+        u = locator.user32
+        callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+        locator._bind(u, 'EnumWindows', wt.BOOL, callback_type, wt.LPARAM)
+        locator._bind(u, 'GetWindowThreadProcessId', wt.DWORD, wt.HWND, ctypes.POINTER(wt.DWORD))
+        locator._bind(u, 'GetClassNameW', ctypes.c_int, wt.HWND, wt.LPWSTR, ctypes.c_int)
+        locator._bind(u, 'IsWindow', wt.BOOL, wt.HWND)
+        def windows(pid):
+            result = []
+            def collect(hwnd, unused):
+                process = wt.DWORD()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(process))
+                if process.value == pid:
+                    name = ctypes.create_unicode_buffer(256)
+                    u.GetClassNameW(hwnd, name, len(name))
+                    if name.value.startswith('ElfMouseLocator_'):
+                        result.append(hwnd)
+                return True
+            self.assertTrue(u.EnumWindows(callback_type(collect), 0))
+            return result
+        def wait(predicate):
+            deadline = time.monotonic()+8
+            while time.monotonic() < deadline:
+                if predicate():
+                    return
+                time.sleep(.02)
+            self.fail('Managed mouse worker timed out')
+        manager = PluginManager(Path(__file__).resolve().parents[1]/'moduel',
+                                listen_keyboard=False, only={'mouseLocator'})
+        try:
+            manager.start()
+            self.assertFalse(manager.is_running('mouseLocator'))
+            manager.toggle('mouseLocator', 'follow')
+            wait(lambda: manager.is_running('mouseLocator'))
+            pid = manager.pid('mouseLocator')
+            wait(lambda: len(windows(pid)) == 4)
+            handles = windows(pid)
+            worker = manager._workers['mouseLocator']
+            manager.toggle('mouseLocator', 'follow')
+            wait(lambda: 'mouseLocator' not in manager._workers)
+            self.assertIsNotNone(worker.process.poll())
+            self.assertFalse(worker.reader.is_alive())
+            self.assertTrue(all(not u.IsWindow(h) for h in handles))
+            manager.toggle('mouseLocator', 'follow')
+            wait(lambda: manager.is_running('mouseLocator'))
+            self.assertNotEqual(manager.pid('mouseLocator'), pid)
+            wait(lambda: len(windows(manager.pid('mouseLocator'))) == 4)
+        finally:
+            manager.close()
+
     def test_timer_uses_requested_120ms_interval(self):
         app = locator.MouseLocator()
         try:

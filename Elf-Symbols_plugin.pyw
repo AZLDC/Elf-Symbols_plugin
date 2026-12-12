@@ -19,11 +19,19 @@ import re
 import subprocess
 # 匯入 sys 取得 PyInstaller 解壓目錄與腳本資訊
 import sys
+# 子程序只執行指定插件，不進入IME、Mutex、托盤或主程式快捷鍵初始化。
+if __name__ == '__main__' and len(sys.argv) == 5 and sys.argv[1] == '--plugin-worker':
+    from plugin_runtime import worker_main
+    worker_main(sys.argv[2], sys.argv[3], sys.argv[4] == 'managed')
+    raise SystemExit(0)
+
 sys.dont_write_bytecode = True
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 插件保留在 exe 旁，讓打包版也能透過移動檔案啟用／停用。
 PLUGIN_BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else BASE_DIR
 MODUEL_DIR = os.path.join(PLUGIN_BASE_DIR, "moduel")
+_plugin_manager = None
+_plugin_menu_ids = {}
 # 匯入 time 供排程、計時與重試控制
 import time
 # 匯入 threading 建立背景計時器與非同步操作
@@ -101,36 +109,17 @@ def _config_file_path() -> str:
 
 
 def _load_moduel_plugins() -> None:
-    """掃描 moduel 資料夾並載入可用擴充模組"""
+    """由主程式管理插件啟停；不將插件程式碼載入主程序。"""
+    global _plugin_manager
+    if _plugin_manager is not None:
+        return
     if not os.path.isdir(MODUEL_DIR):
         return
-
     if PLUGIN_BASE_DIR not in sys.path:
         sys.path.insert(0, PLUGIN_BASE_DIR)
-
-    try:
-        entries = sorted(os.listdir(MODUEL_DIR))
-    except OSError as exc:
-        print(f"無法讀取 moduel 目錄：{exc}")
-        return
-
-    module_names = [
-        entry[:-3]
-        for entry in entries
-        if entry.lower().endswith(".py") and entry.lower() != "__init__.py"
-    ]
-
-    if not module_names:
-        return
-
-    for module_name in module_names:
-        import_name = f"moduel.{module_name}"
-        try:
-            importlib.import_module(import_name)
-            print(f"[INFO] 已載入 moduel 擴充：{import_name}")
-        except Exception:
-            print(f"[ERROR] moduel 擴充載入失敗：{import_name}")
-            traceback.print_exc()
+    from plugin_runtime import PluginManager
+    _plugin_manager = PluginManager(MODUEL_DIR)
+    _plugin_manager.start()
 
 # ============================================================================
 # 應用程式常數定義
@@ -1300,6 +1289,8 @@ def _tray_window_proc(hwnd: wintypes.HWND, msg: wintypes.UINT, wparam: wintypes.
             _show_settings_window()
         elif command_id == IDM_EXIT:
             user32.PostMessageW(hwnd, WM_DESTROY, 0, 0)
+        elif command_id in _plugin_menu_ids and _plugin_manager is not None:
+            _plugin_manager.toggle(_plugin_menu_ids[command_id])
         return 0
     if msg == WM_DESTROY:
         _release_tray_resources()
@@ -1400,6 +1391,18 @@ def _ensure_tray_menu() -> wintypes.HMENU:
     
     # 設定
     user32.AppendMenuW(menu, MF_STRING, IDM_SETTINGS, "設定")
+    _plugin_menu_ids.clear()
+    if _plugin_manager is not None:
+        items = _plugin_manager.items()
+        if items:
+            user32.AppendMenuW(menu, 0x0800, 0, None)  # MF_SEPARATOR
+        for index, (name, title, running) in enumerate(items):
+            command_id = 2000 + index
+            _plugin_menu_ids[command_id] = name
+            user32.AppendMenuW(menu, MF_STRING | (0x0008 if running else 0),
+                               command_id, "插件：" + title)
+        if items:
+            user32.AppendMenuW(menu, 0x0800, 0, None)
     # 關閉
     user32.AppendMenuW(menu, MF_STRING, IDM_EXIT, "關閉APP")
     _tray_menu = menu
@@ -1412,6 +1415,7 @@ def _destroy_tray_menu() -> None:
         _tray_menu = None
 
 def _show_context_menu(hwnd: wintypes.HWND) -> None:
+    _destroy_tray_menu()  # 每次開啟從管理器取得最新狀態，仍沿用主程式托盤。
     menu = _ensure_tray_menu()
     point = wintypes.POINT()
     user32.GetCursorPos(ctypes.byref(point))
@@ -1425,7 +1429,9 @@ def _show_context_menu(hwnd: wintypes.HWND) -> None:
         hwnd,
         None,
     )
-    if cmd:
+    if cmd in _plugin_menu_ids and _plugin_manager is not None:
+        _plugin_manager.toggle(_plugin_menu_ids[cmd])
+    elif cmd:
         user32.PostMessageW(hwnd, WM_COMMAND, cmd, 0)
 
 def _ensure_notify_icon() -> None:
@@ -1930,6 +1936,7 @@ def _acquire_single_instance() -> bool:
 
 
 def main() -> None:
+    global _plugin_manager
     # 防止重複啟動
     if not _acquire_single_instance():
         print("程式已在執行中，請勿重複啟動。")
@@ -1955,7 +1962,12 @@ def main() -> None:
     print("左鍵點擊托盤圖示 = 切換輸入法繁/簡輸出")
     print("托盤圖示執行中...")
 
-    run_tray()
+    try:
+        run_tray()
+    finally:
+        if _plugin_manager is not None:
+            _plugin_manager.close()
+            _plugin_manager = None
 
 if __name__ == "__main__":
     main()

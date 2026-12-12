@@ -1,0 +1,11 @@
+{
+  "name": "滑鼠定位",
+  "managed": true,
+  "auto_start": false,
+  "default_mode": "follow",
+  "sequence_timeout": 0.5,
+  "hotkeys": [
+    {"keys": ["scroll lock", "scroll lock", "ctrl"], "mode": "follow"},
+    {"keys": ["scroll lock", "scroll lock", "alt"], "mode": "center"}
+  ]
+}
