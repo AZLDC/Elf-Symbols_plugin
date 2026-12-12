@@ -145,7 +145,7 @@ class RenderingTests(unittest.TestCase):
         with patch.object(locator, 'upload_markers') as upload, \
                 patch.object(locator.gdi32, 'CreateRectRgn', return_value=1), \
                 patch.object(locator.user32, 'SetWindowRgn', return_value=1), \
-                patch.object(locator.user32, 'SetWindowPos', return_value=1), \
+                patch.object(locator, 'position_windows', create=True), \
                 patch.object(locator.user32, 'ShowWindow'):
             for x in range(100, 1000, 3):
                 app._render(x, 500, (0, 0, 3840, 2160))
@@ -167,29 +167,99 @@ class TopmostTests(unittest.TestCase):
             point._obj.x, point._obj.y = 100, 200
             return True
         with patch.object(locator.user32, 'GetCursorPos', side_effect=cursor), \
-                patch.object(locator.user32, 'SetWindowPos', return_value=True) as move, \
+                patch.object(locator, 'position_windows', create=True) as move, \
                 patch.object(app, '_render') as render, \
                 patch.object(locator, 'upload_markers') as upload, \
                 patch.object(locator.time, 'monotonic', return_value=100) as now:
             app._tick()
-            self.assertEqual(move.call_count, 4)
-            for args, _ in move.call_args_list:
-                self.assertEqual(args[1].value, locator.wt.HWND(-1).value)
-                self.assertEqual(args[-1] & (0x0001 | 0x0002 | 0x0010), 0x0013)
-                self.assertEqual(args[-1] & 0x0040, 0)  # 不改顯示狀態
+            self.assertEqual(move.call_count, 1)
+            positions, flags = move.call_args.args
+            self.assertEqual(positions, [(h, 0, 0, 0, 0) for h in app.windows])
+            self.assertEqual(flags & (0x0001 | 0x0002 | 0x0010), 0x0013)
+            self.assertEqual(flags & 0x0040, 0)  # 不改顯示狀態
             now.return_value = 100.01
             app._tick()
-            self.assertEqual(move.call_count, 4)  # 不每幀搶置頂
+            self.assertEqual(move.call_count, 1)  # 不每幀搶置頂
             now.return_value = 101
             app._tick()
-            self.assertEqual(move.call_count, 8)
+            self.assertEqual(move.call_count, 2)
             render.assert_not_called()
             upload.assert_not_called()
             app.visible = False
             with patch.object(app, '_hide'):
                 now.return_value = 102
                 app._tick()
-            self.assertEqual(move.call_count, 8)
+            self.assertEqual(move.call_count, 2)
+
+
+class BatchPositionTests(unittest.TestCase):
+    def test_clip_failure_releases_only_regions_not_owned_by_windows(self):
+        for creations, assignments, deleted in (
+            ([201, 0], [], [201]),
+            ([201, 202, 203, 204], [1, 0], [202, 203, 204]),
+        ):
+            with self.subTest(creations=creations):
+                app = locator.MouseLocator()
+                app.windows = [1, 2, 3, 4]
+                app._surface_size = (1920, 1080)
+                with patch.object(locator.gdi32, 'CreateRectRgn', side_effect=creations), \
+                        patch.object(locator.user32, 'SetWindowRgn', side_effect=assignments), \
+                        patch.object(locator.gdi32, 'DeleteObject') as delete, \
+                        patch.object(locator, 'position_windows', create=True) as move:
+                    with self.assertRaises(OSError):
+                        app._render(500, 400, (0, 0, 1920, 1080))
+                    self.assertEqual([c.args[0] for c in delete.call_args_list], deleted)
+                    move.assert_not_called()
+
+    def test_all_four_positions_commit_once_using_latest_batch_handle(self):
+        positions = [(h, h*10, h*20, 7, 1080) for h in (1, 2, 3, 4)]
+        with patch.object(locator.user32, 'BeginDeferWindowPos', return_value=100, create=True) as begin, \
+                patch.object(locator.user32, 'DeferWindowPos', side_effect=[101, 102, 103, 104], create=True) as defer, \
+                patch.object(locator.user32, 'EndDeferWindowPos', return_value=True, create=True) as end, \
+                patch.object(locator.user32, 'SetWindowPos') as individual:
+            locator.position_windows(positions, 0x0051)
+            begin.assert_called_once_with(4)
+            self.assertEqual([c.args[0] for c in defer.call_args_list], [100, 101, 102, 103])
+            self.assertEqual([c.args[1] for c in defer.call_args_list], [1, 2, 3, 4])
+            self.assertEqual([c.args[3:7] for c in defer.call_args_list], [p[1:] for p in positions])
+            end.assert_called_once_with(104)
+            individual.assert_not_called()
+
+    def test_failed_begin_or_defer_never_commits_a_partial_frame(self):
+        for begin_result, defer_result in ((0, 10), (10, 0)):
+            with self.subTest(begin=begin_result, defer=defer_result), \
+                    patch.object(locator.user32, 'BeginDeferWindowPos', return_value=begin_result, create=True), \
+                    patch.object(locator.user32, 'DeferWindowPos', return_value=defer_result, create=True), \
+                    patch.object(locator.user32, 'EndDeferWindowPos', create=True) as end, \
+                    patch.object(locator.user32, 'SetWindowPos') as individual:
+                with self.assertRaises(OSError):
+                    locator.position_windows([(1, 0, 0, 7, 1080)], 0x0051)
+                end.assert_not_called()
+                individual.assert_not_called()
+
+    def test_failed_commit_is_reported_without_individual_fallback(self):
+        with patch.object(locator.user32, 'BeginDeferWindowPos', return_value=10, create=True), \
+                patch.object(locator.user32, 'DeferWindowPos', return_value=11, create=True), \
+                patch.object(locator.user32, 'EndDeferWindowPos', return_value=False, create=True), \
+                patch.object(locator.user32, 'SetWindowPos') as individual:
+            with self.assertRaises(OSError):
+                locator.position_windows([(1, 0, 0, 7, 1080)], 0x0051)
+            individual.assert_not_called()
+
+    def test_render_prepares_all_clips_without_redraw_then_moves_all_arms(self):
+        app = locator.MouseLocator()
+        app.windows = [1, 2, 3, 4]
+        app._surface_size = (1920, 1080)
+        events = []
+        with patch.object(locator.gdi32, 'CreateRectRgn', side_effect=[201, 202, 203, 204]), \
+                patch.object(locator.user32, 'SetWindowRgn', side_effect=lambda h, r, redraw: events.append(('clip', h, redraw)) or 1), \
+                patch.object(locator, 'position_windows', side_effect=lambda positions, flags: events.append(('batch', positions)), create=True), \
+                patch.object(locator.user32, 'SetWindowPos', return_value=True) as individual:
+            app._render(500, 400, (0, 0, 1920, 1080))
+            self.assertEqual(events[:4], [('clip', h, False) for h in app.windows])
+            self.assertEqual(events[4][0], 'batch')
+            self.assertEqual([p[0] for p in events[4][1]], app.windows)
+            individual.assert_not_called()
 
 
 class ModeTests(unittest.TestCase):

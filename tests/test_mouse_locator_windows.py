@@ -10,6 +10,15 @@ from unittest.mock import patch
 
 
 class WindowTests(unittest.TestCase):
+    def test_timer_uses_requested_120ms_interval(self):
+        app = locator.MouseLocator()
+        try:
+            with patch.object(locator.user32, 'SetTimer', wraps=locator.user32.SetTimer) as timer:
+                app.start()
+                self.assertEqual(timer.call_args.args[2], 120)
+        finally:
+            app.stop()
+
     def test_real_key_events_switch_modes_without_toggling_visibility(self):
         u = locator.user32
         locator._bind(u, 'IsWindowVisible', wt.BOOL, wt.HWND)
@@ -128,33 +137,35 @@ class WindowTests(unittest.TestCase):
                     for width, height in ((3840, 2160), (7680, 4320)):
                         bounds = (0, 0, width, height)
                         self._render(width//2, height//2, bounds)  # 預先建立原生圖層
-                        with patch.object(locator, 'upload_markers', wraps=locator.upload_markers) as upload:
+                        with patch.object(locator, 'upload_markers', wraps=locator.upload_markers) as upload, \
+                                patch.object(locator.user32, 'EndDeferWindowPos', wraps=locator.user32.EndDeferWindowPos) as commit:
                             durations = []
                             cpu_started = time.thread_time()
                             for i in range(240):
                                 started = time.perf_counter()
                                 self._render(100+i*7, 100+i*3, bounds)
                                 durations.append(time.perf_counter()-started)
-                            samples.append((width, upload.call_count, durations,
+                            samples.append((width, upload.call_count, commit.call_count, durations,
                                             time.thread_time()-cpu_started))
                 finally:
                     done.set()
         app = Probe()
-        move = locator.user32.SetWindowPos
-        def hidden_move(hwnd, after, x, y, w, h, flags):
+        defer = locator.user32.DeferWindowPos
+        def hidden_move(batch, hwnd, after, x, y, w, h, flags):
             # 真實原生更新成本測量；不將測試用 8K 畫布顯示在使用者桌面。
-            return move(hwnd, after, x, y, w, h, flags & ~0x0040)
+            return defer(batch, hwnd, after, x, y, w, h, flags & ~0x0040)
         try:
-            with patch.object(locator.user32, 'SetWindowPos', side_effect=hidden_move):
+            with patch.object(locator.user32, 'DeferWindowPos', side_effect=hidden_move):
                 app.start()
                 # 這是像素快取回歸檢查，30 秒僅防止掛起，不以主機負載判定效能。
                 self.assertTrue(done.wait(30), 'native motion probe timed out')
                 app.stop()
             self.assertIsNone(app._error)
             self.assertEqual(len(samples), 2)
-            for width, uploads, durations, cpu in samples:
+            for width, uploads, commits, durations, cpu in samples:
                 self.assertEqual(uploads, 0)
-                print('Native hidden {}px: 240 updates, mean {:.3f}ms, p95 {:.3f}ms, CPU {:.3f}ms/update, 0 uploads'.format(
+                self.assertEqual(commits, 240)
+                print('Native hidden {}px: 240 batch commits, mean {:.3f}ms, p95 {:.3f}ms, CPU {:.3f}ms/update, 0 uploads'.format(
                     width, sum(durations)/len(durations)*1000, sorted(durations)[227]*1000,
                     cpu/len(durations)*1000))
         finally:
@@ -194,7 +205,7 @@ class WindowTests(unittest.TestCase):
                 time.sleep(.01)
             self.assertTrue(all(u.IsWindowVisible(h) for h in handles))
             self.assertEqual(u.GetForegroundWindow(), foreground)
-            # 四個 SetWindowPos 與座標更新不是原子操作，等候一致快照。
+            # 批次視窗提交與 Python 座標快取仍非同一個操作，等候一致快照。
             deadline = time.monotonic() + 2
             while True:
                 point = app._last_position

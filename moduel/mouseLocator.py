@@ -23,7 +23,7 @@ COLOR = 0x003333FF        # Win32 COLORREF：紅色 RGB(255, 51, 51)
 BACKGROUND_COLOR = 0x00F0AF5A  # 淺藍底 RGB(90, 175, 240)
 BACKGROUND_OPACITY = 96       # 底色約 62% 透明，讓底下內容更容易看清
 SEQUENCE_TIMEOUT = 0.5
-FRAME_MS = 16
+FRAME_MS = 120             # 約每秒8次更新；每幀共用一次游標取樣
 TOPMOST_INTERVAL_SEC = 0.5  # 靜止時只維護層級，不重畫圖像
 
 
@@ -150,6 +150,10 @@ _bind(gdi32, 'CreateDIBSection', wt.HANDLE, wt.HDC, ctypes.POINTER(BITMAPINFOHEA
       wt.UINT, ctypes.POINTER(wt.LPVOID), wt.HANDLE, wt.DWORD)
 _bind(user32, 'SetWindowPos', wt.BOOL, wt.HWND, wt.HWND,
       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
+_bind(user32, 'BeginDeferWindowPos', wt.HANDLE, ctypes.c_int)
+_bind(user32, 'DeferWindowPos', wt.HANDLE, wt.HANDLE, wt.HWND, wt.HWND,
+      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT)
+_bind(user32, 'EndDeferWindowPos', wt.BOOL, wt.HANDLE)
 _bind(user32, 'ShowWindow', wt.BOOL, wt.HWND, ctypes.c_int)
 _bind(user32, 'DestroyWindow', wt.BOOL, wt.HWND)
 _bind(user32, 'GetCursorPos', wt.BOOL, ctypes.POINTER(wt.POINT))
@@ -231,6 +235,23 @@ def upload_markers(handles, width, height, vertical):
 
 OVERLAY_STYLE = 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000
 # WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
+
+
+def position_windows(positions, flags):
+    """以同一批次提交所有標記位置／層級，避免逐條 SetWindowPos。"""
+    if not positions:
+        return
+    batch = user32.BeginDeferWindowPos(len(positions))
+    if not batch:
+        raise ctypes.WinError(ctypes.get_last_error())
+    for hwnd, x, y, width, height in positions:
+        batch = user32.DeferWindowPos(batch, hwnd, wt.HWND(-1),
+                                      x, y, width, height, flags)
+        if not batch:
+            # DeferWindowPos 失敗時 Windows 會釋放批次；不可提交部分結果。
+            raise ctypes.WinError(ctypes.get_last_error())
+    if not user32.EndDeferWindowPos(batch):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 class MouseLocator:
@@ -320,11 +341,9 @@ class MouseLocator:
         now = time.monotonic()
         if not self._shown or now-self._last_topmost < TOPMOST_INTERVAL_SEC:
             return
-        for hwnd in self.windows:
-            if not user32.SetWindowPos(hwnd, wt.HWND(-1), 0, 0, 0, 0,
-                                       0x0001 | 0x0002 | 0x0010 | 0x0200):
-                raise ctypes.WinError(ctypes.get_last_error())
-            # NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER；不更動顯示狀態。
+        position_windows([(hwnd, 0, 0, 0, 0) for hwnd in self.windows],
+                         0x0001 | 0x0002 | 0x0010 | 0x0200)
+        # NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER；不更動顯示狀態。
         self._last_topmost = now
 
     def _hide(self):
@@ -341,22 +360,30 @@ class MouseLocator:
             upload_markers(self.windows[:2], ARM_WIDTH, size[1], True)
             upload_markers(self.windows[2:], size[0], ARM_WIDTH, False)
             self._surface_size = size
-        for hwnd, canvas, visible in zip(self.windows, marker_canvases(x, y, bounds),
-                                         marker_rects(x, y, bounds)):
-            cx, cy, cw, ch = canvas
-            vx, vy, vw, vh = visible
-            region = gdi32.CreateRectRgn(vx-cx, vy-cy, vx-cx+vw, vy-cy+vh)
-            if not region:
-                raise ctypes.WinError(ctypes.get_last_error())
-            # 成功後 HRGN 所有權轉給 Windows，僅失敗時自行釋放。
-            if not user32.SetWindowRgn(hwnd, region, True):
-                error = ctypes.get_last_error()
-                gdi32.DeleteObject(region)
-                raise ctypes.WinError(error)
-            if not user32.SetWindowPos(hwnd, wt.HWND(-1), cx, cy, cw, ch,
-                                       0x0010 | 0x0040 | 0x0001):
-                raise ctypes.WinError(ctypes.get_last_error())
-            # SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOSIZE：只移動，不重建像素。
+        canvases = marker_canvases(x, y, bounds)
+        visible_rects = marker_rects(x, y, bounds)
+        regions = []
+        try:
+            # 先備齊這一幀的全部裁切區域，再套用與批次定位。
+            for canvas, visible in zip(canvases, visible_rects):
+                cx, cy, _, _ = canvas
+                vx, vy, vw, vh = visible
+                region = gdi32.CreateRectRgn(vx-cx, vy-cy, vx-cx+vw, vy-cy+vh)
+                if not region:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                regions.append(region)
+            for index, hwnd in enumerate(self.windows):
+                # 像素已快取；不逐條要求立即重畫，交由後續定位批次更新。
+                if not user32.SetWindowRgn(hwnd, regions[index], False):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                regions[index] = None  # 成功後 HRGN 所有權轉給 Windows。
+            position_windows([(hwnd, *canvas) for hwnd, canvas in zip(self.windows, canvases)],
+                             0x0010 | 0x0040 | 0x0001 | 0x0200)
+            # NOACTIVATE | SHOWWINDOW | NOSIZE | NOOWNERZORDER
+        finally:
+            for region in regions:
+                if region:
+                    gdi32.DeleteObject(region)
         self._shown = True
         self._last_topmost = time.monotonic()
 
