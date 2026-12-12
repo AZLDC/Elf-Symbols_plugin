@@ -23,7 +23,7 @@ COLOR = 0x003333FF        # Win32 COLORREF：紅色 RGB(255, 51, 51)
 BACKGROUND_COLOR = 0x00F0AF5A  # 淺藍底 RGB(90, 175, 240)
 BACKGROUND_OPACITY = 96       # 底色約 62% 透明，讓底下內容更容易看清
 SEQUENCE_TIMEOUT = 0.5
-FRAME_MS = 120             # 約每秒8次更新；每幀共用一次游標取樣
+FRAME_MS = 80              # 每秒12.5次更新；每幀共用一次游標取樣
 TOPMOST_INTERVAL_SEC = 0.5  # 靜止時只維護層級，不重畫圖像
 
 
