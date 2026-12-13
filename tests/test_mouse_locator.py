@@ -85,6 +85,29 @@ class SequenceTests(unittest.TestCase):
 
 
 class GeometryTests(unittest.TestCase):
+    def test_center_mode_connects_left_right_and_bottom_but_keeps_top_gap(self):
+        for bounds in ((0, 0, 1920, 1080), (-2560, -200, 0, 1240)):
+            l, t, r, b = bounds
+            x, y = (l+r)//2, (t+b)//2
+            top, bottom, left, right = locator.marker_rects(x, y, bounds, mode='center')
+            self.assertEqual(top, locator.marker_rects(x, y, bounds)[0])
+            self.assertEqual(top[1]+top[3], y-locator.GAP)
+            self.assertEqual(left[0]+left[2], x)
+            self.assertEqual(right[0], x)
+            self.assertEqual((left[1], left[3]), (right[1], right[3]))
+            self.assertEqual(bottom[1], left[1]+left[3])  # 接到橫線下緣，不重疊加深透明度
+            self.assertEqual(bottom[1]+bottom[3], b)
+            self.assertEqual(bottom[0], x-locator.ARM_WIDTH//2)
+
+    def test_follow_mode_explicitly_preserves_all_four_gaps(self):
+        bounds = (0, 0, 1920, 1080)
+        self.assertEqual(locator.marker_rects(960, 540, bounds, mode='follow'),
+                         locator.marker_rects(960, 540, bounds))
+        top, bottom, left, right = locator.marker_rects(960, 540, bounds, mode='follow')
+        self.assertEqual(bottom[1], 540+locator.GAP)
+        self.assertEqual(left[0]+left[2], 960-locator.GAP)
+        self.assertEqual(right[0], 960+locator.GAP)
+
     def test_four_arms_leave_center_clear_even_on_negative_monitor(self):
         for x, y, bounds in ((500, 400, (0, 0, 3840, 2160)),
                              (-1200, -300, (-3840, -2160, 0, 0)),
@@ -193,6 +216,24 @@ class TopmostTests(unittest.TestCase):
 
 
 class BatchPositionTests(unittest.TestCase):
+    def test_center_render_uses_connected_regions_without_rebuilding_pixels(self):
+        app = locator.MouseLocator()
+        app.mode = 'center'
+        app.windows = [1, 2, 3, 4]
+        app._surface_size = (1920, 1080)
+        with patch.object(locator.gdi32, 'CreateRectRgn', return_value=201) as region, \
+                patch.object(locator.user32, 'SetWindowRgn', return_value=1), \
+                patch.object(locator, 'position_windows'), \
+                patch.object(locator, 'upload_markers') as upload:
+            app._render(960, 540, (0, 0, 1920, 1080))
+            calls = [c.args for c in region.call_args_list]
+            half = locator.ARM_WIDTH//2
+            self.assertEqual(calls[0], (0, 0, locator.ARM_WIDTH, 540-locator.GAP))
+            self.assertEqual(calls[1], (0, 540-half+locator.ARM_WIDTH, locator.ARM_WIDTH, 1080))
+            self.assertEqual(calls[2], (0, 0, 960, locator.ARM_WIDTH))
+            self.assertEqual(calls[3], (960, 0, 1920, locator.ARM_WIDTH))
+            upload.assert_not_called()
+
     def test_clip_failure_releases_only_regions_not_owned_by_windows(self):
         for creations, assignments, deleted in (
             ([201, 0], [], [201]),

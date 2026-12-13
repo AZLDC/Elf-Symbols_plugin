@@ -74,7 +74,7 @@ def marker_canvases(x, y, bounds):
     )
 
 
-def marker_rects(x, y, bounds):
+def marker_rects(x, y, bounds, mode='follow'):
     """延伸至目前螢幕四邊的可見矩形；貼邊時某一臂可為空。"""
     left, top, right, bottom = bounds
     half = ARM_WIDTH // 2
@@ -82,6 +82,12 @@ def marker_rects(x, y, bounds):
         l, r = max(left, min(l, right)), max(left, min(r, right))
         t, b = max(top, min(t, bottom)), max(top, min(b, bottom))
         return l, t, max(0, r-l), max(0, b-t)
+    if mode == 'center':
+        # 左右接成完整橫線，下方接到橫線下緣；各區不重疊，避免疊色變深。
+        return (clip(x-half, top, x-half+ARM_WIDTH, y-GAP),
+                clip(x-half, y-half+ARM_WIDTH, x-half+ARM_WIDTH, bottom),
+                clip(left, y-half, x, y-half+ARM_WIDTH),
+                clip(x, y-half, right, y-half+ARM_WIDTH))
     return (clip(x-half, top, x-half+ARM_WIDTH, y-GAP),
             clip(x-half, y+GAP, x-half+ARM_WIDTH, bottom),
             clip(left, y-half, x-GAP, y-half+ARM_WIDTH),
@@ -370,7 +376,7 @@ class MouseLocator:
             upload_markers(self.windows[2:], size[0], ARM_WIDTH, False)
             self._surface_size = size
         canvases = marker_canvases(x, y, bounds)
-        visible_rects = marker_rects(x, y, bounds)
+        visible_rects = marker_rects(x, y, bounds, self.mode)
         regions = []
         try:
             # 先備齊這一幀的全部裁切區域，再套用與批次定位。

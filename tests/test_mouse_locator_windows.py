@@ -11,6 +11,11 @@ from unittest.mock import patch
 
 class WindowTests(unittest.TestCase):
     def test_managed_mouse_controller_does_not_install_its_own_keyboard_hook(self):
+        u = locator.user32
+        locator._bind(u, 'GetWindowRect', wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
+        locator._bind(u, 'GetWindowRgn', ctypes.c_int, wt.HWND, wt.HANDLE)
+        locator._bind(locator.gdi32, 'GetRgnBox', ctypes.c_int, wt.HANDLE, ctypes.POINTER(wt.RECT))
+        old_dpi = u.SetThreadDpiAwarenessContext(wt.HANDLE(-4))
         with patch.object(locator.keyboard, 'hook') as hook:
             controller = locator.start_plugin('center')
             try:
@@ -23,8 +28,25 @@ class WindowTests(unittest.TestCase):
                     time.sleep(.01)
                 self.assertTrue(controller.locator.visible)
                 self.assertEqual(controller.locator.mode, 'center')
+                app = controller.locator
+                expected = locator.marker_rects(*app._last_position, app._last_bounds, mode='center')
+                for hwnd, (x, y, width, height) in zip(app.windows, expected):
+                    rect, box = wt.RECT(), wt.RECT()
+                    region = locator.gdi32.CreateRectRgn(0, 0, 0, 0)
+                    try:
+                        self.assertTrue(u.GetWindowRect(hwnd, ctypes.byref(rect)))
+                        self.assertNotEqual(u.GetWindowRgn(hwnd, region), 0)
+                        locator.gdi32.GetRgnBox(region, ctypes.byref(box))
+                        if width and height:
+                            self.assertEqual((rect.left+box.left, rect.top+box.top,
+                                              box.right-box.left, box.bottom-box.top),
+                                             (x, y, width, height))
+                    finally:
+                        locator.gdi32.DeleteObject(region)
             finally:
                 controller.stop()
+                if old_dpi:
+                    u.SetThreadDpiAwarenessContext(old_dpi)
             self.assertFalse(controller.locator._thread.is_alive())
             self.assertEqual(controller.locator.windows, [])
 
@@ -80,12 +102,12 @@ class WindowTests(unittest.TestCase):
         finally:
             manager.close()
 
-    def test_timer_uses_requested_120ms_interval(self):
+    def test_timer_uses_requested_80ms_interval(self):
         app = locator.MouseLocator()
         try:
             with patch.object(locator.user32, 'SetTimer', wraps=locator.user32.SetTimer) as timer:
                 app.start()
-                self.assertEqual(timer.call_args.args[2], 120)
+                self.assertEqual(timer.call_args.args[2], 80)
         finally:
             app.stop()
 
