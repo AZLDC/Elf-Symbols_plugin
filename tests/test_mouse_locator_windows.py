@@ -52,7 +52,11 @@ class WindowTests(unittest.TestCase):
 
     def test_host_closes_real_mouse_windows_and_reopens_fresh_worker(self):
         from pathlib import Path
+        import plugin_runtime as runtime
         from plugin_runtime import PluginManager
+        button = patch.object(runtime, '_right_button_down', return_value=False)
+        down = button.start()
+        self.addCleanup(button.stop)
         u = locator.user32
         callback_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
         locator._bind(u, 'EnumWindows', wt.BOOL, callback_type, wt.LPARAM)
@@ -90,11 +94,20 @@ class WindowTests(unittest.TestCase):
             wait(lambda: len(windows(pid)) == 4)
             handles = windows(pid)
             worker = manager._workers['mouseLocator']
+            down.return_value = True
+            wait(lambda: manager._applied_modes.get('mouseLocator') == 'center')
+            self.assertEqual(manager.get_mode('mouseLocator'), 'follow')
+            self.assertEqual(manager.pid('mouseLocator'), pid)
+            down.return_value = False
+            wait(lambda: manager._applied_modes.get('mouseLocator') == 'follow')
+            down.return_value = True
+            wait(lambda: manager._applied_modes.get('mouseLocator') == 'center')
             manager.toggle('mouseLocator', 'follow')
             wait(lambda: 'mouseLocator' not in manager._workers)
             self.assertIsNotNone(worker.process.poll())
             self.assertFalse(worker.reader.is_alive())
             self.assertTrue(all(not u.IsWindow(h) for h in handles))
+            down.return_value = False
             manager.toggle('mouseLocator', 'follow')
             wait(lambda: manager.is_running('mouseLocator'))
             self.assertNotEqual(manager.pid('mouseLocator'), pid)
@@ -111,7 +124,7 @@ class WindowTests(unittest.TestCase):
         finally:
             app.stop()
 
-    def test_real_key_events_switch_modes_without_toggling_visibility(self):
+    def test_ctrl_toggles_while_host_temporary_modes_preserve_visibility_and_alt_is_disabled(self):
         u = locator.user32
         locator._bind(u, 'IsWindowVisible', wt.BOOL, wt.HWND)
         locator._bind(u, 'GetWindowRect', wt.BOOL, wt.HWND, ctypes.POINTER(wt.RECT))
@@ -144,21 +157,23 @@ class WindowTests(unittest.TestCase):
             with patch.object(u, 'GetCursorPos', side_effect=stationary):
                 app.start()
                 sequence('alt', 56)
-                wait_state('center', False)  # 切模式仍隱藏
-                sequence('alt', 56)
+                wait_state('follow', False)
+                sequence('ctrl', 29)
+                wait_state('follow', True, (point.x, point.y))
+                app.select_mode('center')  # 模擬主程式按住右鍵命令
                 wait_state('center', True, center)
                 rect = wt.RECT()
                 self.assertTrue(u.GetWindowRect(app.windows[0], ctypes.byref(rect)))
                 self.assertEqual(rect.left, center[0]-locator.ARM_WIDTH//2)
                 with patch.object(locator, 'upload_markers', wraps=locator.upload_markers) as upload:
-                    sequence('ctrl', 29)
-                    wait_state('follow', True, (point.x, point.y))  # 切模式仍顯示
+                    app.select_mode('follow')  # 放開右鍵，仍維持顯示
+                    wait_state('follow', True, (point.x, point.y))
                     self.assertTrue(u.GetWindowRect(app.windows[0], ctypes.byref(rect)))
                     self.assertEqual(rect.left, point.x-locator.ARM_WIDTH//2)
                     sequence('ctrl', 29)
                     wait_state('follow', False)
                     sequence('alt', 56)
-                    wait_state('center', False)
+                    wait_state('follow', False)
                     upload.assert_not_called()
         finally:
             app.stop()

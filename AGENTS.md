@@ -14,3 +14,4 @@
 - 啟用插件時須讀取磁碟新版並建立新worker；隱藏即關閉worker並回收其資源，下次啟用不得沿用舊模組／舊程序。模式切換遵循原有「異模式不切顯隱」規則。
 - 新插件使用同名 `.plugin.json` 登錄快捷鍵與預設模式，實作 `start_plugin(mode)` 回傳含 `set_mode(mode)`、`stop()` 的控制器；參考 `moduel/mouseLocator.py`。worker不安裝管理用快捷鍵hook。
 - 更新runtime或worker入口時須驗證正常關閉、卡住的啟動／停止、父程序退出、快速啟停、來源更新與windowed串流，並同步維護發布ZIP內容。
+- 滑鼠標線的顯示開關只用 Scroll、Scroll、Ctrl。主程式在標線已啟用時讀取右鍵按住狀態，暫時傳送置中模式，放開回到追隨；不改開關基準模式，不啟動已關閉插件。Scroll、Scroll、Alt 已取消。

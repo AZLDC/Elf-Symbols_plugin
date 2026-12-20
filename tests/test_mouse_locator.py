@@ -38,12 +38,12 @@ class SequenceTests(unittest.TestCase):
             self.scroll(.1)
             self.assertEqual(self.key(name, .2), 'follow')
 
-    def test_alt_selects_center_mode_once_per_press(self):
+    def test_alt_sequence_is_cancelled(self):
         for name in ('alt', 'left alt', 'right alt'):
             self.setUp()
             self.scroll(0)
             self.scroll(.1)
-            self.assertEqual(self.key(name, .2), 'center')
+            self.assertFalse(self.key(name, .2))
             self.assertFalse(self.key(name, .21))
 
     def test_alt_without_sequence_or_after_timeout_does_not_select_mode(self):
@@ -318,7 +318,7 @@ class ModeTests(unittest.TestCase):
                         self.assertEqual(app.mode, requested)
                         self.assertEqual(app.visible, not visible if requested == current else visible)
 
-    def test_center_tracks_current_monitor_and_skips_motion_within_monitor(self):
+    def test_temporary_center_stays_on_captured_monitor_until_return_to_follow(self):
         app = locator.MouseLocator()
         app.mode, app.visible = 'center', True
         cursor = [100, 200]
@@ -339,8 +339,8 @@ class ModeTests(unittest.TestCase):
             keep.assert_called_once()
             cursor[:] = [-2200, 700]
             app._tick()
-            self.assertEqual(render.call_args.args, (-1280, 520, second))
-            self.assertEqual(app._last_position, (-1280, 520))
+            self.assertEqual(render.call_count, 1)
+            self.assertEqual(app._last_position, (960, 540))
             # 切到跟隨模式：不改顯示狀態，當幀回到游標位置。
             app.toggle('follow')
             app._tick()

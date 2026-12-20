@@ -4,8 +4,8 @@
   "auto_start": false,
   "default_mode": "follow",
   "sequence_timeout": 0.5,
+  "hold_mode": {"button": "right", "mode": "center"},
   "hotkeys": [
-    {"keys": ["scroll lock", "scroll lock", "ctrl"], "mode": "follow"},
-    {"keys": ["scroll lock", "scroll lock", "alt"], "mode": "center"}
+    {"keys": ["scroll lock", "scroll lock", "ctrl"], "mode": "follow"}
   ]
 }

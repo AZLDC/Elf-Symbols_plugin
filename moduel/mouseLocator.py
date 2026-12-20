@@ -1,6 +1,6 @@
-"""滑鼠定位玩具：Scroll、Scroll、Ctrl 跟隨；Scroll、Scroll、Alt 螢幕中心。
+"""滑鼠定位玩具：Scroll、Scroll、Ctrl 開關；顯示時按住右鍵暫時置中。
 
-同模式快捷鍵切換顯示；不同模式快捷鍵只切模式，保留顯示狀態。
+Ctrl組合只切顯示；右鍵暫時定位由主程式傳送模式，不切換顯隱。
 
 連同同名.plugin.json由主程式登錄；每次啟用讀新版，隱藏即結束程序。
 控制調度及托盤統一歸主程式，worker不另外安裝管理快捷鍵。
@@ -56,8 +56,6 @@ class Sequence:
         if self.count == 2:
             if name in ('ctrl', 'left ctrl', 'right ctrl'):
                 mode = 'follow'
-            elif name in ('alt', 'left alt', 'right alt'):
-                mode = 'center'
         self.count = 0
         return mode
 
@@ -277,6 +275,7 @@ class MouseLocator:
         self._surface_size = None
         self._shown = False
         self._last_topmost = 0.0
+        self._center_bounds = None
 
     def toggle(self, mode=None):
         """由視窗執行緒按序處理；None 表示切換目前模式的顯示狀態。"""
@@ -316,12 +315,15 @@ class MouseLocator:
     def _tick(self):
         while not self._commands.empty():
             command = self._commands.get_nowait()
+            previous_mode = self.mode
             if isinstance(command, tuple):
                 self.mode = command[1]
             elif command is None or command == self.mode:
                 self.visible = not self.visible
             else:
                 self.mode = command
+            if self.mode != previous_mode:
+                self._center_bounds = None
             self._last_position = None
         if not self.visible:
             self._hide()
@@ -338,6 +340,9 @@ class MouseLocator:
             return
         bounds = monitor_bounds(*position)
         if self.mode == 'center':
+            if self._center_bounds is None:
+                self._center_bounds = bounds
+            bounds = self._center_bounds
             left, top, right, bottom = bounds
             anchor = ((left+right)//2, (top+bottom)//2)
         else:
@@ -415,6 +420,7 @@ class MouseLocator:
             if message == 0x007E:  # WM_DISPLAYCHANGE
                 self._last_position = None
                 self._surface_size = None
+                self._center_bounds = None
                 return 0
             if message == 0x0084:  # WM_NCHITTEST (layered style also passes across threads)
                 return -1  # HTTRANSPARENT

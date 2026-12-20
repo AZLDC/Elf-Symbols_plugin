@@ -29,6 +29,88 @@ def start_plugin(mode):
 
 
 class RuntimeTests(unittest.TestCase):
+    def use_right_button_hold(self):
+        self.manager.close()
+        path = self.root/'one.plugin.json'
+        data = json.loads(path.read_text())
+        data['hotkeys'] = data['hotkeys'][:1]
+        data['hold_mode'] = {'button': 'right', 'mode': 'center'}
+        path.write_text(json.dumps(data))
+        self.manager = runtime.PluginManager(self.root, listen_keyboard=False)
+        self.manager.start()
+        self.addCleanup(self.manager.close)
+
+    def test_right_button_temporarily_centers_only_an_active_worker(self):
+        with patch.object(runtime, '_right_button_down', return_value=True, create=True) as button:
+            self.use_right_button_hold()
+            time.sleep(.2)
+            self.assertFalse(self.manager.is_running('one'))
+            button.assert_not_called()
+            button.return_value = False
+            self.manager.toggle('one', 'follow')
+            self.wait(lambda: self.manager.is_running('one'))
+            pid = self.manager.pid('one')
+            button.return_value = True
+            self.wait(lambda: self.state().get('mode') == 'center')
+            self.assertEqual(self.manager.get_mode('one'), 'follow')
+            self.assertEqual(self.manager.pid('one'), pid)
+            button.return_value = False
+            self.wait(lambda: self.state().get('mode') == 'follow')
+            self.assertEqual(self.manager.pid('one'), pid)
+            button.return_value = True
+            self.wait(lambda: self.state().get('mode') == 'center')
+            self.manager.toggle('one', 'follow')  # 按住右鍵時Ctrl仍直接關閉
+            self.wait(lambda: 'one' not in self.manager._workers)
+            calls = button.call_count
+            time.sleep(.2)
+            self.assertFalse(self.manager.is_running('one'))
+            self.assertEqual(button.call_count, calls)
+
+    def test_removed_alt_shortcut_does_not_enable_or_change_modes(self):
+        self.use_right_button_hold()
+        for kind, name, code in (('down', 'scroll lock', 70), ('up', 'scroll lock', 70),
+                                 ('down', 'scroll lock', 70), ('up', 'scroll lock', 70),
+                                 ('down', 'alt', 56), ('up', 'alt', 56)):
+            self.manager._on_key(SimpleNamespace(name=name, event_type=kind, scan_code=code))
+        self.assertTrue(self.manager._commands.empty())
+        self.assertEqual(self.manager.get_mode('one'), 'follow')
+        self.assertFalse(self.manager.is_running('one'))
+
+    def test_removing_old_center_binding_resets_selection_without_hiding(self):
+        self.manager.toggle('one', 'center')
+        self.wait(lambda: self.manager.get_mode('one') == 'center')
+        self.manager.toggle('one', 'center')
+        self.wait(lambda: self.manager.is_running('one'))
+        pid = self.manager.pid('one')
+        path = self.root/'one.plugin.json'
+        data = json.loads(path.read_text())
+        data['hotkeys'] = data['hotkeys'][:1]
+        data['hold_mode'] = {'button': 'right', 'mode': 'center'}
+        with patch.object(runtime, '_right_button_down', return_value=False):
+            path.write_text(json.dumps(data))
+            self.manager.refresh()
+            self.wait(lambda: self.manager.get_mode('one') == 'follow'
+                      and self.state().get('mode') == 'follow')
+            self.assertEqual(self.manager.pid('one'), pid)
+            self.manager.toggle('one', 'follow')
+            self.wait(lambda: 'one' not in self.manager._workers)
+
+    def test_removing_hold_setting_restores_active_worker_to_follow(self):
+        with patch.object(runtime, '_right_button_down', return_value=True) as button:
+            self.use_right_button_hold()
+            self.manager.toggle('one', 'follow')
+            self.wait(lambda: self.state().get('mode') == 'center')
+            pid = self.manager.pid('one')
+            path = self.root/'one.plugin.json'
+            data = json.loads(path.read_text())
+            data.pop('hold_mode')
+            path.write_text(json.dumps(data))
+            self.manager.refresh()
+            self.wait(lambda: self.manager._specs['one']['hold_mode'] is None)
+            button.return_value = False
+            self.wait(lambda: self.state().get('mode') == 'follow')
+            self.assertEqual(self.manager.pid('one'), pid)
+
     @staticmethod
     def cleanup_process(process):
         if process.poll() is None:
@@ -317,6 +399,14 @@ class RuntimeTests(unittest.TestCase):
 
 
 class ShortcutTests(unittest.TestCase):
+    def test_right_button_uses_only_current_down_bit(self):
+        with patch.object(runtime, '_mouse_button_api', side_effect=[0, 1, -32768, -32767]) as api:
+            self.assertFalse(runtime._right_button_down())
+            self.assertFalse(runtime._right_button_down())
+            self.assertTrue(runtime._right_button_down())
+            self.assertTrue(runtime._right_button_down())
+            self.assertTrue(all(call.args == (0x02,) for call in api.call_args_list))
+
     def test_named_shortcuts_timeout_and_autorepeat(self):
         sequence = runtime.ShortcutSequence([
             {'keys': ['scroll lock', 'scroll lock', 'ctrl'], 'mode': 'follow'},

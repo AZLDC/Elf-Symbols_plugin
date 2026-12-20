@@ -48,6 +48,14 @@ Files: build_release.bat; README.md; AGENTS.md.
 
 ## Ledger
 
+### Follow-up: 右鍵暫時置中
+
+- [x] Ctrl保留顯示開關；JSON及插件舊鍵盤辨識皆取消Alt綁定。
+- [x] 主程式只對啟用worker讀取右鍵高位，80ms檢查；永久模式與已套用暫時模式分開，按住時Ctrl仍可關閉。
+- [x] worker鎖住首次置中的螢幕，放開回follow；沿用固定T字、追隨留白與快取。
+- [x] metadata每秒掃描，取消舊模式時復原永久選擇；審查發現移除hold設定時暫時center不復原，新增測試重現後修正。
+- [x] 完整58項回歸、語法與差異檢查通過；審查確認設定移除的復原問題已解決，提交codex/plugins。
+
 - 使用者已確認每次顯示讀新版、隱藏即關閉且釋放乾淨。採用獨立程序以兼容沒有stop的舊插件。
 - 本輪先完成120ms與批次移動，已通過24 unit、5 native；審查未發現具體問題，未量測實際GPU百分比降幅。
 - 獨立審查重現legacy啟外部程序繼承stdout造成reader不退出；新增測試先FAIL，再隔離OS標準handle／Python fileno為NUL並保留print代理。預設繼承及顯式stdout=sys.stdout皆驗證回收成功，外部應用程式保持存活。

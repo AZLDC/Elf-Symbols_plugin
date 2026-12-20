@@ -16,6 +16,19 @@ import traceback
 PROTOCOL = '@ELF_PLUGIN@'
 START_TIMEOUT = 5
 STOP_TIMEOUT = 4
+HOLD_POLL_INTERVAL = .08
+_mouse_button_api = None
+
+
+def _right_button_down():
+    """只讀實體右鍵的按住狀態，不安裝或攔截滑鼠hook。"""
+    global _mouse_button_api
+    if _mouse_button_api is None:
+        import ctypes
+        api = ctypes.WinDLL('user32', use_last_error=True).GetAsyncKeyState
+        api.argtypes, api.restype = [ctypes.c_int], ctypes.c_short
+        _mouse_button_api = api
+    return bool(_mouse_button_api(0x02) & 0x8000)
 
 
 def _log(message):
@@ -151,11 +164,17 @@ class _Worker:
 def _read_spec(path):
     descriptor = path.with_suffix('.plugin.json')
     data = json.loads(descriptor.read_text(encoding='utf-8')) if descriptor.exists() else {}
+    hold = data.get('hold_mode')
+    if hold is not None and (not isinstance(hold, dict) or hold.get('button') != 'right'
+                             or not isinstance(hold.get('mode'), str) or not hold['mode']
+                             or not data.get('managed', False)):
+        raise ValueError('hold_mode需要managed插件、right按鈕與有效mode')
     return dict(path=path, name=str(data.get('name', path.stem)),
                 managed=bool(data.get('managed', False)),
                 auto_start=bool(data.get('auto_start', not descriptor.exists())),
                 default_mode=str(data.get('default_mode', 'default')),
-                hotkeys=data.get('hotkeys', []), timeout=float(data.get('sequence_timeout', .5)))
+                hotkeys=data.get('hotkeys', []), timeout=float(data.get('sequence_timeout', .5)),
+                hold_mode=hold)
 
 
 class PluginManager:
@@ -170,6 +189,8 @@ class PluginManager:
         self._closed = threading.Event()
         self._thread = None
         self._hook = None
+        self._applied_modes = {}
+        self._last_hold_poll = 0.0
 
     def start(self):
         if self._thread is not None:
@@ -229,11 +250,18 @@ class PluginManager:
                     if old is None or (old['hotkeys'], old['timeout']) != (spec['hotkeys'], spec['timeout']):
                         self._sequences[name] = ShortcutSequence(spec['hotkeys'], spec['timeout'])
                     self._specs[name] = spec
-                    self._modes.setdefault(name, spec['default_mode'])
+                    allowed_modes = {spec['default_mode'], *(h['mode'] for h in spec['hotkeys'])}
+                    previous = self._modes.get(name, spec['default_mode'])
+                    self._modes[name] = previous if previous in allowed_modes else spec['default_mode']
                     first_seen = name not in self._seen
                     self._seen.add(name)
                 if first_seen and spec['auto_start']:
                     self._commands.put(('enable', name, None))
+                restore = (previous != self._modes[name] or not spec['hold_mode'])
+                if (restore and self.is_running(name)
+                        and self._applied_modes.get(name) != self._modes[name]):
+                    self._workers[name].send_mode(self._modes[name])
+                    self._applied_modes[name] = self._modes[name]
             except Exception as exc:
                 _log('插件描述讀取失敗 {}: {}'.format(name, exc))
         with self._lock:
@@ -251,6 +279,7 @@ class PluginManager:
             worker.close()
             with self._lock:
                 self._workers.pop(name, None)
+                self._applied_modes.pop(name, None)
 
     def _handle(self, action, name, mode):
         with self._lock:
@@ -262,6 +291,7 @@ class PluginManager:
             if self.is_running(name):
                 try:
                     self._workers[name].send_mode(mode)
+                    self._applied_modes[name] = mode
                 except (OSError, ValueError):
                     self._stop(name)
                     raise
@@ -279,20 +309,49 @@ class PluginManager:
         worker = _Worker(spec, current)
         with self._lock:
             self._workers[name] = worker
+            self._applied_modes[name] = current
+        self._last_hold_poll = 0.0
+
+    def _hold_targets(self):
+        with self._lock:
+            return [(name, worker, self._specs[name]['hold_mode'])
+                    for name, worker in self._workers.items()
+                    if name in self._specs and self._specs[name]['hold_mode']
+                    and worker.process.poll() is None]
+
+    def _sync_hold_modes(self):
+        targets = self._hold_targets()
+        now = time.monotonic()
+        if not targets or now-self._last_hold_poll < HOLD_POLL_INTERVAL:
+            return
+        self._last_hold_poll = now
+        down = _right_button_down()
+        for name, worker, hold in targets:
+            desired = hold['mode'] if down else self._modes[name]
+            if desired == self._applied_modes.get(name):
+                continue
+            try:
+                worker.send_mode(desired)
+                self._applied_modes[name] = desired
+            except (OSError, ValueError) as exc:
+                self._errors[name] = str(exc)
+                self._stop(name)
 
     def _serve(self):
+        next_scan = time.monotonic()+1
         try:
             while not self._closed.is_set():
                 name = None
                 try:
                     try:
-                        command = self._commands.get(timeout=1)
+                        interval = HOLD_POLL_INTERVAL if self._hold_targets() else 1
+                        command = self._commands.get(timeout=min(interval, max(.001, next_scan-time.monotonic())))
                     except queue.Empty:
-                        command = ('refresh', None, None)
+                        command = ('pulse', None, None)
                     if command is None or self._closed.is_set():
                         break
                     action, name, mode = command
-                    if action == 'refresh':
+                    if action == 'refresh' or time.monotonic() >= next_scan:
                         self._scan()
                         with self._lock:
                             dead = [n for n, w in self._workers.items() if w.process.poll() is not None]
@@ -303,8 +362,10 @@ class PluginManager:
                                     self._errors[dead_name] = worker.error
                                 _log(worker.error)
                             self._stop(dead_name)
-                    else:
+                        next_scan = time.monotonic()+1
+                    if action not in ('refresh', 'pulse'):
                         self._handle(action, name, mode)
+                    self._sync_hold_modes()
                 except Exception as exc:
                     with self._lock:
                         self._errors[name] = str(exc)
