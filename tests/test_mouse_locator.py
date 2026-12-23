@@ -3,6 +3,8 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
+import plugin_runtime as runtime
+
 
 spec = importlib.util.spec_from_file_location(
     'mouse_locator_test_target',
@@ -51,7 +53,7 @@ class SequenceTests(unittest.TestCase):
         self.key('alt', .01, 'up')
         self.scroll(.1)
         self.scroll(.2)
-        self.assertFalse(self.key('alt', .7))
+        self.assertFalse(self.key('alt', 1.2))
 
     def test_repeat_is_not_a_second_scroll(self):
         self.key('scroll lock', 0)
@@ -67,9 +69,14 @@ class SequenceTests(unittest.TestCase):
             self.assertTrue(self.key(final, .3, code=29))
 
     def test_timeout_is_for_whole_sequence(self):
-        self.scroll(0)
-        self.scroll(.3)
-        self.assertFalse(self.key('ctrl', .6))
+        spec = runtime._read_spec(Path(locator.__file__))
+        for elapsed, expected in ((.8, 'follow'), (1.0, 'follow'), (1.01, False)):
+            for sequence in (locator.Sequence(), runtime.ShortcutSequence(spec['hotkeys'], spec['timeout'])):
+                with self.subTest(sequence=type(sequence).__name__, elapsed=elapsed):
+                    self.sequence = sequence
+                    self.scroll(0)
+                    self.scroll(.4)
+                    self.assertEqual(self.key('ctrl', elapsed), expected)
 
     def test_other_key_cancels_sequence(self):
         self.scroll(0)
